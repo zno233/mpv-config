@@ -14,6 +14,7 @@ files/
 
 # personal resource
 fonts/超级字体包
+script-opts/uosc_webdav_loader.conf
 
 # Git mirrors used by scripts/manager.lua (not nested worktrees)
 .manager/
