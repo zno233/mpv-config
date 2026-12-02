@@ -1471,6 +1471,11 @@ local state = {
     -- Bulk playlist changes fire the observer once per file. Suppress the
     -- expensive full-playlist scan until the batch is complete.
     suppress_playlist_sync = false,
+
+    -- `loadfile` commands are queued. Reorder/title the playlist only after a
+    -- self script-message barrier confirms every append has been applied.
+    playlist_reorder_token = 0,
+    pending_playlist_reorder = nil,
 }
 
 
@@ -2758,6 +2763,32 @@ local function set_playlist_titles(nodes)
 end
 
 
+local function handle_playlist_ready(token)
+    local pending = state.pending_playlist_reorder
+    token = tonumber(token)
+
+    if not pending or not token or pending.token ~= token then
+        return
+    end
+
+    state.pending_playlist_reorder = nil
+
+    if pending.selected_index > 1 then
+        -- `to` is the final list position before removal, not the post-removal
+        -- index. Moving 0 to selected_index yields the intended sorted order.
+        mp.commandv(
+            "playlist-move",
+            "0",
+            tostring(pending.selected_index)
+        )
+    end
+
+    set_playlist_titles(pending.playlist)
+    state.suppress_playlist_sync = false
+    sync_added_from_playlist()
+end
+
+
 local function play_file(url)
     if not url then
         return
@@ -2800,10 +2831,19 @@ local function play_file(url)
     end
 
     -- Load the selected file first so playback starts immediately, then append
-    -- the rest of the directory and move the selected entry into its sorted
-    -- position. This keeps mpv/uosc's playlist in sync with the directory
-    -- without waiting for every URL to be queued before playback begins.
+    -- the rest of the directory. loadfile is queued, so reordering and titles
+    -- must wait for the `playlist-ready` barrier below; doing them immediately
+    -- would act on an incomplete playlist.
+    local token = state.playlist_reorder_token + 1
+
+    state.playlist_reorder_token = token
+    state.pending_playlist_reorder = {
+        token = token,
+        playlist = playlist,
+        selected_index = selected_index,
+    }
     state.suppress_playlist_sync = true
+
     mp.commandv("loadfile", with_auth(url), "replace")
 
     for index, node in ipairs(playlist) do
@@ -2812,17 +2852,12 @@ local function play_file(url)
         end
     end
 
-    if selected_index > 1 then
-        mp.commandv(
-            "playlist-move",
-            "0",
-            tostring(selected_index - 1)
-        )
-    end
-
-    set_playlist_titles(playlist)
-    state.suppress_playlist_sync = false
-    sync_added_from_playlist()
+    mp.commandv(
+        "script-message-to",
+        script_name,
+        "playlist-ready",
+        tostring(token)
+    )
 end
 
 
@@ -3179,6 +3214,7 @@ end
 
 
 mp.register_script_message("webdav-event", handle_event)
+mp.register_script_message("playlist-ready", handle_playlist_ready)
 mp.register_script_message("open", open_browser)
 mp.register_script_message("toggle", toggle_browser)
 mp.register_script_message("refresh", function()
