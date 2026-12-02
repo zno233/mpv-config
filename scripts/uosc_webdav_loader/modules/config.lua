@@ -37,6 +37,50 @@ local o = {
 options.read_options(o, "uosc_webdav_loader")
 
 
+-- Clamp numeric options to sane ranges. Bad values here are dangerous:
+-- max_concurrent=0 deadlocks the scan scheduler (menu stuck on "loading"),
+-- max_folders=0 fails every scan instantly, and a negative timeout is
+-- rejected by curl. Warn when a configured value had to be corrected.
+local function clamp_number(name, minimum, fallback)
+    local value = tonumber(o[name])
+
+    if value == nil then
+        msg.warn(string.format("Invalid '%s'; using %d", name, fallback))
+        o[name] = fallback
+        return
+    end
+
+    local clamped = url.clamp(value, minimum, math.huge, fallback)
+
+    if clamped ~= value then
+        msg.warn(string.format(
+            "'%s'=%s out of range; using %d",
+            name,
+            tostring(value),
+            clamped
+        ))
+        o[name] = clamped
+    end
+end
+
+clamp_number("connect_timeout", 1, 10)
+clamp_number("max_time", 1, 30)
+clamp_number("max_concurrent", 1, 4)
+clamp_number("cache_ttl", 0, 300)
+clamp_number("cache_max_files", 0, 1000)
+clamp_number("max_depth", 0, 6)
+clamp_number("max_folders", 1, 5000)
+clamp_number("max_items", 0, 5000)
+
+if o.append_mode ~= "append" and o.append_mode ~= "append-play" then
+    msg.warn(string.format(
+        "Invalid 'append_mode'=%s; using 'append'",
+        tostring(o.append_mode)
+    ))
+    o.append_mode = "append"
+end
+
+
 local function configuration_error()
     local url_value = url.trim(o.url)
 

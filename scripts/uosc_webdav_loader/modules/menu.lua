@@ -23,6 +23,8 @@ local o = config.o
 local MENU_TYPE = state.MENU_TYPE
 local COMMAND_PREFIX = state.COMMAND_PREFIX
 
+local notify = require("modules.notify").notify
+
 local AUDIO_EXTENSIONS = {
     mp3 = true, flac = true, aac = true, ogg = true, m4a = true,
     wav = true, opus = true, wma = true, ape = true, alac = true,
@@ -33,13 +35,6 @@ local IMAGE_EXTENSIONS = {
     jpg = true, jpeg = true, png = true, webp = true, gif = true,
     bmp = true, avif = true,
 }
-
-
--- Show an OSD message and log it to the console for observability.
-local function notify(text, duration)
-    mp.osd_message(text, duration or 3)
-    msg.info(text)
-end
 
 
 ----------------------------------------------------------------------
@@ -88,6 +83,52 @@ local function item_hint(node, include_relative)
 end
 
 
+-- Per-node display memo. The menu is rebuilt up to 1 Hz during scans with as
+-- many as `max_items` rows, and media_icon/item_hint depend only on
+-- immutable node fields — so compute them once per node. Weak keys let the
+-- entries vanish together with the node tables they describe (each rebuild
+-- of a listing replaces them wholesale).
+local display_cache = setmetatable({}, { __mode = "k" })
+
+local function cached_display(node, field, compute)
+    local entry = display_cache[node]
+
+    if not entry then
+        entry = {}
+        display_cache[node] = entry
+    end
+
+    local value = entry[field]
+
+    if value == nil then
+        value = compute()
+        -- `false` is the sentinel for "computed to nil" so a nil hint is not
+        -- recomputed on every rebuild.
+        entry[field] = value == nil and false or value
+    end
+
+    return value == false and nil or value
+end
+
+
+local function node_icon(node)
+    return cached_display(node, "icon", function()
+        return media_icon(node.url)
+    end)
+end
+
+
+local function node_hint(node, include_relative)
+    return cached_display(
+        node,
+        include_relative and "hint_rel" or "hint",
+        function()
+            return item_hint(node, include_relative)
+        end
+    )
+end
+
+
 local function file_actions(node)
     -- `build_node` / `sanitize_cached_nodes` always set `node.key`; no need to
     -- re-canonicalize on every menu rebuild.
@@ -119,10 +160,27 @@ end
 local function file_item(node, include_relative)
     return {
         title = node.name,
-        icon = media_icon(node.url),
-        hint = item_hint(node, include_relative),
+        icon = node_icon(node),
+        hint = node_hint(node, include_relative),
         value = node.url,
         actions = file_actions(node),
+        keep_open = true,
+    }
+end
+
+
+local function folder_item(node, include_relative)
+    local hint = "Folder"
+
+    if include_relative and node.relative and node.relative ~= "" then
+        hint = url.truncated_utf8(node.relative, 48)
+    end
+
+    return {
+        title = node.name,
+        icon = "folder",
+        hint = hint,
+        value = node.url,
         keep_open = true,
     }
 end
@@ -140,17 +198,21 @@ local function close_menu()
         return
     end
 
+    -- Capture the current directory before teardown: reset_browser_state
+    -- clears current_url, so cleanup must run against the saved value.
+    local current_url = state.get_current_url()
+
     if state.is_menu_opened() then
         state.inc_pending_closes()
     end
 
     state.cancel_work()
 
-    cache.close_cleanup(state.get_current_url())
-
     mp.commandv("script-message-to", "uosc", "close-menu", MENU_TYPE)
 
     state.reset_browser_state()
+
+    cache.close_cleanup(current_url)
 end
 
 
@@ -168,9 +230,27 @@ local function navigate_to(folder_url, opts)
         return
     end
 
+    -- Defense in depth: never follow a folder outside the configured root.
+    -- Directory hrefs come from the server; with_auth already refuses to
+    -- attach credentials to out-of-root URLs, and this stops the browser
+    -- from navigating there at all. The guard runs before any state
+    -- mutation, so a rejected call leaves the browser untouched.
+    local root = state.get_root_url() or url.normalize_folder_url(o.url)
+
+    if root and not url.is_within_root(folder_url, root) then
+        notify("WebDAV: folder is outside the configured root.", 5)
+        return
+    end
+
     local push_history = opts.push_history ~= false
     local force = opts.force == true
-    local is_refresh = state.get_view() == "browse"
+    -- Only a menu that is already on screen can be *refreshed*. open_browser
+    -- sets current_url first and then navigates to the same URL (root, or a
+    -- remembered directory equal to it); without the menu-open gate that
+    -- sent update-menu to uosc, which ignores it when no menu is open, so the
+    -- browser never appeared.
+    local is_refresh = state.is_menu_opened()
+        and state.get_view() == "browse"
         and state.get_current_url()
         and url.same_url(state.get_current_url(), folder_url)
 
@@ -193,10 +273,6 @@ local function navigate_to(folder_url, opts)
     state.set_search_query("")
     state.set_search_origin(nil)
 
-    if not is_refresh then
-        state.set_pending_select(true)
-    end
-
     state.set_current_url(folder_url)
     state.set_root_url(url.normalize_folder_url(o.url) or folder_url)
 
@@ -217,7 +293,7 @@ local function navigate_to(folder_url, opts)
 
         if not ok then
             if opts.fallback and not url.same_url(folder_url, opts.fallback) then
-                mp.msg.warn(
+                msg.warn(
                     string.format(
                         "Saved WebDAV folder is unavailable (%s): %s",
                         folder_url,
@@ -240,7 +316,7 @@ local function navigate_to(folder_url, opts)
             state.set_folders({})
             state.set_folder_set({})
 
-            mp.msg.error(
+            msg.error(
                 string.format(
                     "WebDAV folder scan failed for %s: %s",
                     folder_url,
@@ -271,7 +347,7 @@ local function navigate_to(folder_url, opts)
         local folders_list = state.get_folders()
         local files_list = state.get_files()
 
-        mp.msg.info(
+        msg.info(
             string.format(
                 "WebDAV folder loaded: %s (%d folders, %d files)",
                 folder_url,
@@ -392,7 +468,6 @@ local function open_search_view()
     state.clear_errors()
     state.clear_error()
     state.set_progress(nil)
-    state.set_pending_select(false)
 
     bus.send_menu(true)
 end
@@ -452,6 +527,9 @@ local function build_menu_data()
     local first_content = nil
     local truncated_count = 0
     local total_content = 0
+    -- Assigned after build_header_items(); read by build_status_items() to
+    -- detect "headers only" (i.e. no content rows yet) while loading.
+    local header_count = 0
 
     local function push_item(item)
         items[#items + 1] = item
@@ -460,69 +538,67 @@ local function build_menu_data()
         end
     end
 
-    local function check_limit(added, limit, total_content_val)
-        if limit > 0 and added >= limit then
-            truncated_count = total_content_val - added
-            return true
-        end
-        return false
-    end
+    -- One limit-aware content builder shared by all three views. `groups`
+    -- is an ordered list of { nodes = ..., item = node -> menu item }; rows
+    -- are pushed until o.max_items (0 = unlimited) is reached, and anything
+    -- beyond the limit is counted into truncated_count for the footnote.
+    local function build_content(groups)
+        local limit = o.max_items
+        local added = 0
+        local total = 0
 
-    local function finalize_limit(added, limit, total_content_val)
-        if truncated_count == 0 and limit > 0 and added >= limit and total_content_val > added then
-            truncated_count = total_content_val - added
+        for _, group in ipairs(groups) do
+            total = total + #group.nodes
+        end
+
+        total_content = total
+
+        for _, group in ipairs(groups) do
+            for _, node in ipairs(group.nodes) do
+                if limit > 0 and added >= limit then
+                    break
+                end
+
+                push_item(group.item(node))
+                added = added + 1
+            end
+
+            if limit > 0 and added >= limit then
+                break
+            end
+        end
+
+        if total > added then
+            truncated_count = total - added
         end
     end
 
     local function build_all_content()
-        total_content = #state.get_files()
-        local limit = o.max_items
-
-        for index, node in ipairs(state.get_files()) do
-            if limit > 0 and index > limit then
-                truncated_count = #state.get_files() - limit
-                break
-            end
-
-            push_item(file_item(node, true))
-        end
+        build_content({
+            {
+                nodes = state.get_files(),
+                item = function(node)
+                    return file_item(node, true)
+                end,
+            },
+        })
     end
 
     local function build_search_content()
-        total_content = #state.get_folders() + #state.get_files()
-        local limit = o.max_items
-        local added = 0
-
-        for _, node in ipairs(state.get_folders()) do
-            if check_limit(added, limit, total_content) then
-                break
-            end
-
-            push_item({
-                title = node.name,
-                icon = "folder",
-                hint = node.relative and node.relative ~= ""
-                    and url.truncated_utf8(node.relative, 48)
-                    or "Folder",
-                value = node.url,
-                keep_open = true,
-            })
-
-            added = added + 1
-        end
-
-        finalize_limit(added, limit, total_content)
-
-        if not (limit > 0 and added >= limit) then
-            for _, node in ipairs(state.get_files()) do
-                if check_limit(added, limit, total_content) then
-                    break
-                end
-
-                push_item(file_item(node, true))
-                added = added + 1
-            end
-        end
+        build_content({
+            {
+                nodes = state.get_folders(),
+                item = function(node)
+                    return folder_item(node, true)
+                end,
+            },
+            {
+                nodes = state.get_files(),
+                item = function(node)
+                    return file_item(node, true)
+                end,
+            },
+        })
     end
 
     local function build_browse_content()
@@ -541,38 +617,20 @@ local function build_menu_data()
             }
         end
 
-        total_content = #state.get_folders() + #state.get_files()
-        local limit = o.max_items
-        local added = 0
-
-        for _, node in ipairs(state.get_folders()) do
-            if check_limit(added, limit, total_content) then
-                break
-            end
-
-            push_item({
-                title = node.name,
-                icon = "folder",
-                hint = "Folder",
-                value = node.url,
-                keep_open = true,
-            })
-
-            added = added + 1
-        end
-
-        finalize_limit(added, limit, total_content)
-
-        if not (limit > 0 and added >= limit) then
-            for _, node in ipairs(state.get_files()) do
-                if check_limit(added, limit, total_content) then
-                    break
-                end
-
-                push_item(file_item(node, false))
-                added = added + 1
-            end
-        end
+        build_content({
+            {
+                nodes = state.get_folders(),
+                item = function(node)
+                    return folder_item(node, false)
+                end,
+            },
+            {
+                nodes = state.get_files(),
+                item = function(node)
+                    return file_item(node, false)
+                end,
+            },
+        })
 
         if not first_content then
             -- If the folder is empty, select ".." so Enter/Backspace is useful.
@@ -791,7 +849,7 @@ local function build_menu_data()
 
     build_header_items()
 
-    local header_count = #items
+    header_count = #items
 
     -- Content -------------------------------------------------------
     if mode_is_all then

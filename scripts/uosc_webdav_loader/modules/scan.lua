@@ -16,6 +16,8 @@ local xml = require "modules.xml"
 local config = require "modules.config"
 local bus = require "modules.bus"
 
+local notify = require("modules.notify").notify
+
 local M = {}
 
 local o = config.o
@@ -30,13 +32,6 @@ for extension in (o.extensions or ""):gmatch("[^,]+") do
         ext_set[extension] = true
         ext_set_empty = false
     end
-end
-
-
--- Show an OSD message and log it to the console for observability.
-local function notify(text, duration)
-    mp.osd_message(text, duration or 3)
-    msg.info(text)
 end
 
 
@@ -84,12 +79,16 @@ local function make_nodes(folder_url, entries)
                     full = url.normalize_folder_url(full) or full
                     local name = url.filename_from_url(full)
 
+                    -- normalize_folder_url only strips query/fragment and
+                    -- ensures a trailing slash, so canonical(normalize(x)) ==
+                    -- canonical(x): the key computed above is still valid.
                     folders[#folders + 1] = build_node(
                         full,
                         name,
                         true,
                         nil,
-                        entry.modified
+                        entry.modified,
+                        key
                     )
                 else
                     local extension = url.get_extension(full)
@@ -230,7 +229,7 @@ local function scheduler_run(scheduler)
 
         if not ok then
             release()
-            mp.msg.error("WebDAV scan task error: " .. tostring(err))
+            msg.error("WebDAV scan task error: " .. tostring(err))
         end
     end
 
@@ -254,7 +253,7 @@ local function add_scan_error(context, folder_url, err)
 
     local text = tostring(folder_url) .. " -> " .. tostring(err)
     context.errors[#context.errors + 1] = text
-    mp.msg.warn("WebDAV scan error: " .. text)
+    msg.warn("WebDAV scan error: " .. text)
 end
 
 
@@ -297,6 +296,10 @@ local function start_recursive_scan(force, opts)
         limit_reached = false,
         scheduler = new_scheduler(o.max_concurrent),
         last_progress = 0,
+        -- Set whenever a matched file/folder is appended, so the 1 Hz
+        -- progress tick can skip the O(n log n) re-sort when nothing new
+        -- arrived (progress counters still change as folders are scanned).
+        results_dirty = false,
     }
 
     state.set_crawl(context)
@@ -310,7 +313,6 @@ local function start_recursive_scan(force, opts)
     state.set_progress({ folders = 0, files = 0 })
     state.set_current_url(root)
     state.set_root_url(configured_root)
-    state.set_pending_select(not is_search)
 
     if is_search then
         state.set_search_query(search_text)
@@ -344,8 +346,7 @@ local function start_recursive_scan(force, opts)
             files = #context.files,
         })
 
-        table.sort(context.files, node_less)
-        table.sort(context.folders, node_less)
+        sort_results(context)
 
         state.set_files(context.files)
 
@@ -388,7 +389,7 @@ local function start_recursive_scan(force, opts)
             )
         end
 
-        mp.msg.info(
+        msg.info(
             string.format(
                 "WebDAV %s scan done: %d file(s), %d folder(s), %d result(s), %d error(s)",
                 is_search and "search" or "recursive",
@@ -400,7 +401,24 @@ local function start_recursive_scan(force, opts)
         )
     end
 
-    local function task_done()
+    local function sort_results(context)
+    table.sort(context.files, node_less)
+    table.sort(context.folders, node_less)
+end
+
+
+-- 将节点追加到结果列表，若 key 已存在则跳过。统一设置 results_dirty
+-- 以便进度 tick 知道需要重排并重新推送菜单。
+local function add_unique(context, set_table, target_list, key, node)
+    if not set_table[key] then
+        set_table[key] = true
+        context.results_dirty = true
+        target_list[#target_list + 1] = node
+    end
+end
+
+
+local function task_done()
         if context.cancelled then
             return
         end
@@ -436,7 +454,7 @@ local function start_recursive_scan(force, opts)
             local ok, err = pcall(task, done)
 
             if not ok then
-                mp.msg.error("WebDAV scan task error: " .. tostring(err))
+                msg.error("WebDAV scan task error: " .. tostring(err))
                 done()
             end
         end)
@@ -451,11 +469,14 @@ local function start_recursive_scan(force, opts)
 
         context.last_progress = now
 
-        if is_search then
+        if is_search and context.results_dirty then
             -- Show matches as they arrive instead of waiting for the whole
             -- tree crawl to finish. Large WebDAV libraries can take minutes.
-            table.sort(context.files, node_less)
-            table.sort(context.folders, node_less)
+            -- Only pay the sort when new matches actually arrived since the
+            -- last tick; scanning folders without matches must stay cheap.
+            context.results_dirty = false
+
+            sort_results(context)
 
             state.set_files(context.files)
             state.set_folders(context.folders)
@@ -527,14 +548,10 @@ local function start_recursive_scan(force, opts)
                         if not is_search
                             or node.name:lower():find(search_query, 1, true)
                         then
-                            local file_key = node.key
-
-                            if not context.file_set[file_key] then
-                                context.file_set[file_key] = true
-
-                                context.files[#context.files + 1] = {
+                            add_unique(context, context.file_set, context.files,
+                                node.key, {
                                     url = node.url,
-                                    key = file_key,
+                                    key = node.key,
                                     name = node.name,
                                     sort_key = relative ~= ""
                                         and url.natural_sort_key(
@@ -544,8 +561,7 @@ local function start_recursive_scan(force, opts)
                                     relative = relative,
                                     size = node.size,
                                     modified = node.modified,
-                                }
-                            end
+                                })
                         end
                     end
 
@@ -566,13 +582,10 @@ local function start_recursive_scan(force, opts)
                                     true
                                 )
                             then
-                                local folder_key = folder.key
-
-                                if not context.folder_set[folder_key] then
-                                    context.folder_set[folder_key] = true
-                                    context.folders[#context.folders + 1] = {
+                                add_unique(context, context.folder_set,
+                                    context.folders, folder.key, {
                                         url = folder.url,
-                                        key = folder_key,
+                                        key = folder.key,
                                         name = folder.name,
                                         sort_key = url.natural_sort_key(
                                             child_relative
@@ -580,8 +593,7 @@ local function start_recursive_scan(force, opts)
                                         relative = relative,
                                         is_dir = true,
                                         modified = folder.modified,
-                                    }
-                                end
+                                    })
                             end
 
                             crawl_folder(
@@ -605,10 +617,6 @@ end
 
 
 M.list_folder = list_folder
-M.new_scheduler = new_scheduler
-M.scheduler_run = scheduler_run
-M.scheduler_push = scheduler_push
-M.add_scan_error = add_scan_error
 M.start_recursive_scan = start_recursive_scan
 
 return M

@@ -3,7 +3,7 @@ Browser state for uosc_webdav_loader.
 
 Centralized state table and session-management helpers. Other modules should
 access state through the exported accessor methods below rather than reading or
-writing `state.state` fields directly, so that every state change goes through a
+writing the raw table directly, so that every state change goes through a
 single, inspectable API.
 ]]
 
@@ -40,7 +40,6 @@ local state = {
     errors = {},
     error = nil,
     progress = nil,
-    pending_select = false,
 
     generation = 0,
     handles = {},
@@ -60,15 +59,6 @@ local state = {
     playlist_reorder_token = 0,
     pending_playlist_reorder = nil,
 }
-
--- Internal access to the raw table (kept for the `handles` set and for
--- modules that genuinely need direct table access). Prefer the accessor
--- methods below.
-local function raw()
-    return state
-end
-
-M.raw = raw
 
 -- ----------------------------------------------------------------------
 -- Read accessors
@@ -127,15 +117,11 @@ local function get_selected()
 end
 
 local function is_selected(url_value)
-    return state.selected[url_value] == true
+    return state.selected[url.canonical_url(url_value)] == true
 end
 
 local function is_added(url_value)
     return state.added[url.canonical_url(url_value)] == true
-end
-
-local function get_added()
-    return state.added
 end
 
 local function get_errors()
@@ -148,14 +134,6 @@ end
 
 local function get_progress()
     return state.progress
-end
-
-local function is_pending_select()
-    return state.pending_select
-end
-
-local function get_generation()
-    return state.generation
 end
 
 local function is_stale(generation)
@@ -235,10 +213,12 @@ local function set_folder_set(value)
 end
 
 local function toggle_selected(url_value)
-    if state.selected[url_value] then
-        state.selected[url_value] = nil
+    local key = url.canonical_url(url_value)
+
+    if state.selected[key] then
+        state.selected[key] = nil
     else
-        state.selected[url_value] = true
+        state.selected[key] = true
     end
 end
 
@@ -248,10 +228,6 @@ end
 
 local function mark_added(url_value)
     state.added[url.canonical_url(url_value)] = true
-end
-
-local function clear_added()
-    state.added = {}
 end
 
 local function set_added(map)
@@ -266,23 +242,18 @@ local function clear_error()
     state.error = nil
 end
 
-local function add_error(text)
-    if #state.errors >= 20 then
-        return
-    end
-    state.errors[#state.errors + 1] = tostring(text)
-end
-
 local function clear_errors()
     state.errors = {}
 end
 
-local function set_progress(progress)
-    state.progress = progress
+-- Replace the whole error list (used by scan completion to publish its
+-- collected per-folder errors in one shot).
+local function set_errors(list)
+    state.errors = list or {}
 end
 
-local function set_pending_select(value)
-    state.pending_select = value
+local function set_progress(progress)
+    state.progress = progress
 end
 
 local function set_crawl(context)
@@ -306,7 +277,9 @@ local function set_pending_playlist_reorder(pending)
 end
 
 local function dec_pending_closes()
-    state.pending_closes = state.pending_closes - 1
+    if state.pending_closes > 0 then
+        state.pending_closes = state.pending_closes - 1
+    end
 end
 
 local function inc_pending_closes()
@@ -410,7 +383,6 @@ end
 -- Module API surface
 -- ----------------------------------------------------------------------
 
-M.state = state
 M.MENU_TYPE = MENU_TYPE
 M.COMMAND_PREFIX = COMMAND_PREFIX
 
@@ -430,12 +402,9 @@ M.get_folder_set = get_folder_set
 M.get_selected = get_selected
 M.is_selected = is_selected
 M.is_added = is_added
-M.get_added = get_added
 M.get_errors = get_errors
 M.get_error = get_error
 M.get_progress = get_progress
-M.is_pending_select = is_pending_select
-M.get_generation = get_generation
 M.is_stale = is_stale
 M.is_suppress_playlist_sync = is_suppress_playlist_sync
 M.get_playlist_reorder_token = get_playlist_reorder_token
@@ -459,14 +428,12 @@ M.set_folder_set = set_folder_set
 M.toggle_selected = toggle_selected
 M.clear_selected = clear_selected
 M.mark_added = mark_added
-M.clear_added = clear_added
 M.set_added = set_added
 M.set_error = set_error
 M.clear_error = clear_error
-M.add_error = add_error
 M.clear_errors = clear_errors
+M.set_errors = set_errors
 M.set_progress = set_progress
-M.set_pending_select = set_pending_select
 M.set_crawl = set_crawl
 M.clear_crawl = clear_crawl
 M.set_suppress_playlist_sync = set_suppress_playlist_sync
@@ -478,7 +445,6 @@ M.dec_pending_closes = dec_pending_closes
 
 -- Lifecycle / helpers
 M.reset_browser_state = reset_browser_state
-M.clear_handles = clear_handles
 M.track_handle = track_handle
 M.cancel_work = cancel_work
 M.selection_count = selection_count

@@ -222,9 +222,7 @@ end
 
 
 M.curl_binary = curl_binary
-M.http_error = http_error
 M.with_auth = with_auth
 M.propfind = propfind
-M.PROPFIND_BODY = PROPFIND_BODY
 
 return M

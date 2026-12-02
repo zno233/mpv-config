@@ -37,6 +37,8 @@ end
 
 local script_name = mp.get_script_name()
 
+local notify = require("modules.notify").notify
+
 local state = require "modules.state"
 local menu = require "modules.menu"
 local actions = require "modules.actions"
@@ -142,6 +144,19 @@ local function handle_activate(event)
 end
 
 
+-- Run a menu event handler without letting a single bad event take the
+-- script down. Every branch (search/activate/back/close) goes through here
+-- so errors are reported uniformly instead of only on some paths.
+local function guarded(label, fn, ...)
+    local ok, err = pcall(fn, ...)
+
+    if not ok then
+        msg.error(string.format("WebDAV %s error: %s", label, tostring(err)))
+        notify(string.format("WebDAV error: %s", tostring(err)), 5)
+    end
+end
+
+
 local function handle_event(json)
     local ok, event = pcall(utils.parse_json, json)
 
@@ -157,29 +172,24 @@ local function handle_event(json)
     end
 
     if event.type == "search" then
-        local ok_search, err = pcall(menu.handle_search, event.query)
-
-        if not ok_search then
-            msg.error("WebDAV search error: " .. tostring(err))
-            mp.osd_message("WebDAV search error: " .. tostring(err), 5)
-        end
+        guarded("search", menu.handle_search, event.query)
     elseif event.type == "activate" then
-        local ok_event, err = pcall(handle_activate, event)
-
-        if not ok_event then
-            msg.error("WebDAV activate error: " .. tostring(err))
-            mp.osd_message("WebDAV error: " .. tostring(err), 5)
-        end
+        guarded("activate", handle_activate, event)
     elseif event.type == "back" then
-        menu.go_back()
+        guarded("back", menu.go_back)
     elseif event.type == "close" then
         if state.get_pending_closes() > 0 then
             state.dec_pending_closes()
             return
         end
 
+        -- Capture the directory before teardown so the last-dir persistence
+        -- still has a URL to write after reset_browser_state clears it.
+        local current_url = state.get_current_url()
+
         state.reset_browser_state()
         state.cancel_work()
+        cache.close_cleanup(current_url)
     end
 end
 
@@ -212,12 +222,12 @@ local function open_browser()
     local config_error = config.configuration_error()
 
     if config_error then
-        mp.osd_message("WebDAV: " .. config_error, 7)
+        notify("WebDAV: " .. config_error, 7)
         return
     end
 
     if not uosc_available() then
-        mp.osd_message("WebDAV: uosc is required for the browser UI.", 7)
+        notify("WebDAV: uosc is required for the browser UI.", 7)
         return
     end
 
@@ -227,7 +237,6 @@ local function open_browser()
     state.set_menu_opened(false)
     state.set_root_url(url.normalize_folder_url(o.url))
     state.set_current_url(state.get_root_url())
-    state.set_pending_select(true)
 
     actions.sync_added_from_playlist()
 
@@ -275,7 +284,7 @@ end
 local playlist_update_timer = nil
 
 mp.observe_property("playlist", "native", function()
-    if state.is_suppress_playlist_sync() then
+    if not state.is_open() or state.is_suppress_playlist_sync() then
         return
     end
 

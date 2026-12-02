@@ -7,6 +7,8 @@ after async `loadfile`; [added] sync from the mpv playlist.
 
 local mp = require "mp"
 
+local notify = require("modules.notify").notify
+
 local url = require "modules.url"
 local state = require "modules.state"
 local http = require "modules.http"
@@ -161,10 +163,7 @@ local function queue_file(url_value)
     end
 
     if state.is_added(url_value) then
-        mp.osd_message(
-            "Already in playlist: " .. url.filename_from_url(url_value),
-            2
-        )
+        notify("Already in playlist: " .. url.filename_from_url(url_value), 2)
         return false
     end
 
@@ -220,12 +219,9 @@ local function add_selected()
     state.clear_selected()
 
     if added > 0 then
-        mp.osd_message(
-            string.format("Added %d file(s) to playlist.", added),
-            3
-        )
+        notify(string.format("Added %d file(s) to playlist.", added), 3)
     else
-        mp.osd_message("No new selected files to add.", 2)
+        notify("No new selected files to add.", 2)
     end
 
     bus.send_menu(false)

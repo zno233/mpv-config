@@ -20,7 +20,51 @@ local o = config.o
 local is_windows = package.config:sub(1, 1) == "\\"
 
 local folder_cache = {}
+-- Insertion order of memory-cache keys (FIFO eviction, not LRU). Recursive
+-- scans cache every visited folder; without a bound that can grow to
+-- hundreds of MB on large libraries.
+local folder_cache_order = {}
+local MEMORY_CACHE_MAX = 1024
 local DISK_CACHE_VERSION = 1
+
+
+-- Insert `key` into the memory cache, evicting the oldest entries above
+-- MEMORY_CACHE_MAX. Re-inserting an existing key keeps its original
+-- position (still FIFO, documented as such — not LRU).
+local function remember_in_memory(key, entry)
+    if not folder_cache[key] then
+        folder_cache_order[#folder_cache_order + 1] = key
+    end
+
+    folder_cache[key] = entry
+
+    while #folder_cache_order > MEMORY_CACHE_MAX do
+        local oldest = table.remove(folder_cache_order, 1)
+
+        if oldest then
+            folder_cache[oldest] = nil
+        end
+    end
+end
+
+
+-- Drop a key from both the cache and its order slot so the order array
+-- never holds stale keys (which would otherwise accumulate unboundedly
+-- as entries expire).
+local function forget_in_memory(key)
+    if not folder_cache[key] then
+        return
+    end
+
+    folder_cache[key] = nil
+
+    for index, ordered_key in ipairs(folder_cache_order) do
+        if ordered_key == key then
+            table.remove(folder_cache_order, index)
+            break
+        end
+    end
+end
 
 
 ----------------------------------------------------------------------
@@ -348,6 +392,14 @@ local cache_temp_counter = 0
 local process_id = tostring(utils.getpid and utils.getpid() or "0")
 
 
+local function warn_cache_write(path)
+    if not cache_write_warned then
+        cache_write_warned = true
+        msg.warn("Could not write WebDAV cache file: " .. path)
+    end
+end
+
+
 local function write_disk_cache(key, files, folders, time)
     local paths = get_cache_paths()
 
@@ -389,10 +441,7 @@ local function write_disk_cache(key, files, folders, time)
     local wrote, write_result = pcall(write_text_file, temp, data)
 
     if not wrote or write_result ~= true then
-        if not cache_write_warned then
-            cache_write_warned = true
-            msg.warn("Could not write WebDAV cache file: " .. temp)
-        end
+        warn_cache_write(temp)
         return
     end
 
@@ -409,10 +458,7 @@ local function write_disk_cache(key, files, folders, time)
         pcall(os.remove, temp)
 
         if not direct or direct_result ~= true then
-            if not cache_write_warned then
-                cache_write_warned = true
-                msg.warn("Could not write WebDAV cache file: " .. target)
-            end
+            warn_cache_write(target)
             return
         end
     end
@@ -425,6 +471,21 @@ end
 -- Memory + disk cache API
 ----------------------------------------------------------------------
 
+-- files/folders arrays are copied both into and out of the cache, so every
+-- caller (the populating listing and each later reader) owns its own array
+-- and can sort, append to, or reassign it freely. The node tables inside
+-- are still shared read-only: never mutate node fields.
+local function copy_list(list)
+    local out = {}
+
+    for index = 1, #list do
+        out[index] = list[index]
+    end
+
+    return out
+end
+
+
 local function cache_get(url_value)
     if o.cache_ttl <= 0 then
         return nil
@@ -434,31 +495,29 @@ local function cache_get(url_value)
     local entry = folder_cache[key]
 
     if entry and os.time() - entry.time <= o.cache_ttl then
-        -- Return a shallow copy so callers cannot mutate the cached entry's
-        -- top-level fields. The nested files/folders tables are shared
-        -- read-only; callers must not append to or reassign them.
         return {
             time = entry.time,
-            files = entry.files,
-            folders = entry.folders,
+            files = copy_list(entry.files),
+            folders = copy_list(entry.folders),
         }
     end
 
     if entry then
-        folder_cache[key] = nil
+        forget_in_memory(key)
     end
 
     entry = read_disk_cache(key)
 
     if entry then
-        local copy = {
-            time = entry.time,
-            files = entry.files,
-            folders = entry.folders,
-        }
-        folder_cache[key] = copy
+        -- read_disk_cache returns freshly parsed arrays, safe to store as-is;
+        -- this reader still gets its own copies below.
+        remember_in_memory(key, entry)
         msg.verbose("WebDAV disk cache hit: " .. key)
-        return copy
+        return {
+            time = entry.time,
+            files = copy_list(entry.files),
+            folders = copy_list(entry.folders),
+        }
     end
 
     return nil
@@ -473,11 +532,14 @@ local function cache_set(url_value, files, folders, persist)
     local key = url.canonical_url(url_value)
     local time = os.time()
 
-    folder_cache[key] = {
+    -- Store copies: the caller keeps its own arrays (it hands them straight
+    -- to the menu/state), and later readers get further copies from
+    -- cache_get — no array is shared with the cache at any point.
+    remember_in_memory(key, {
         time = time,
-        files = files,
-        folders = folders,
-    }
+        files = copy_list(files),
+        folders = copy_list(folders),
+    })
 
     if persist ~= false then
         write_disk_cache(key, files, folders, time)
@@ -606,22 +668,12 @@ local function close_cleanup(current_url)
 end
 
 
-M.expand_path = expand_path
-M.is_absolute_path = is_absolute_path
-M.read_text_file = read_text_file
-M.write_text_file = write_text_file
-M.ensure_directory = ensure_directory
-M.get_cache_paths = get_cache_paths
-M.cache_hash = cache_hash
-M.cache_file_path = cache_file_path
-M.sanitize_cached_nodes = sanitize_cached_nodes
-M.prune_cache = prune_cache
-M.read_disk_cache = read_disk_cache
-M.write_disk_cache = write_disk_cache
+-- Public surface: only the entry points other modules call. Everything else
+-- (path helpers, disk IO, pruning) stays module-private.
 M.cache_get = cache_get
 M.cache_set = cache_set
-M.write_last_directory = write_last_directory
 M.remember_directory = remember_directory
 M.load_last_directory = load_last_directory
+M.close_cleanup = close_cleanup
 
 return M

@@ -7,6 +7,7 @@ creating import cycles.
 ]]
 
 local mp = require "mp"
+local msg = require "mp.msg"
 local utils = require "mp.utils"
 
 local state = require "modules.state"
@@ -35,8 +36,28 @@ local function send_menu(reset)
         return
     end
 
-    local data, first_content = menu_builder and menu_builder() or nil
-    local json = data and utils.format_json(data) or nil
+    -- Building/serialising menu data must never take the whole script down:
+    -- a bad node here would otherwise break play/queue/close as well, since
+    -- they all rebuild the menu on their way out.
+    local ok, data, first_content = pcall(menu_builder or function() end)
+
+    if not ok or type(data) ~= "table" then
+        msg.error("WebDAV menu build failed: " .. tostring(data))
+        return
+    end
+
+    local json_ok, json = pcall(utils.format_json, data)
+
+    if not json_ok or type(json) ~= "string" then
+        msg.error("WebDAV menu JSON serialisation failed: " .. tostring(json))
+        return
+    end
+
+    -- uosc ignores update-menu when no menu of this type is open, so which
+    -- of the two commands goes out decides whether the browser appears at all.
+    msg.debug(
+        "WebDAV menu: " .. (reset and "open-menu" or "update-menu")
+    )
 
     if reset then
         if state.is_menu_opened() then
