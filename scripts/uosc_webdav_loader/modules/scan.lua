@@ -1,0 +1,614 @@
+--[[
+Recursive scan layer for uosc_webdav_loader.
+
+Concurrency-limited, cancellable folder crawls (manual only), per-folder
+PROPFIND listing with cache, and progressive progress updates during search.
+]]
+
+local mp = require "mp"
+local msg = require "mp.msg"
+
+local url = require "modules.url"
+local http = require "modules.http"
+local cache = require "modules.cache"
+local state = require "modules.state"
+local xml = require "modules.xml"
+local config = require "modules.config"
+local bus = require "modules.bus"
+
+local M = {}
+
+local o = config.o
+
+local ext_set = {}
+local ext_set_empty = true
+
+for extension in (o.extensions or ""):gmatch("[^,]+") do
+    extension = url.trim(extension):lower()
+
+    if extension ~= "" then
+        ext_set[extension] = true
+        ext_set_empty = false
+    end
+end
+
+
+-- Show an OSD message and log it to the console for observability.
+local function notify(text, duration)
+    mp.osd_message(text, duration or 3)
+    msg.info(text)
+end
+
+
+----------------------------------------------------------------------
+-- Node building
+----------------------------------------------------------------------
+
+local function node_less(left, right)
+    if left.sort_key == right.sort_key then
+        return left.url < right.url
+    end
+
+    return left.sort_key < right.sort_key
+end
+
+
+local function build_node(node_url, name, is_dir, size, modified, key)
+    name = name or url.filename_from_url(node_url)
+
+    return {
+        url = node_url,
+        key = key or url.canonical_url(node_url),
+        name = name,
+        sort_key = url.natural_sort_key(name),
+        is_dir = is_dir == true,
+        size = size,
+        modified = modified,
+    }
+end
+
+
+local function make_nodes(folder_url, entries)
+    local files = {}
+    local folders = {}
+    local base_key = url.canonical_url(folder_url)
+
+    for _, entry in ipairs(entries) do
+        local full = url.url_join(folder_url, entry.href)
+
+        if full and full ~= "" then
+            local key = url.canonical_url(full)
+
+            if key ~= base_key and key ~= "" then
+                if entry.is_dir then
+                    full = url.normalize_folder_url(full) or full
+                    local name = url.filename_from_url(full)
+
+                    folders[#folders + 1] = build_node(
+                        full,
+                        name,
+                        true,
+                        nil,
+                        entry.modified
+                    )
+                else
+                    local extension = url.get_extension(full)
+
+                    if ext_set_empty or ext_set[extension] then
+                        -- `full` is not rewritten for files, so the `key`
+                        -- computed above can be reused instead of re-canonicalizing.
+                        files[#files + 1] = build_node(
+                            full,
+                            url.filename_from_url(full),
+                            false,
+                            entry.size,
+                            entry.modified,
+                            key
+                        )
+                    end
+                end
+            end
+        end
+    end
+
+    table.sort(files, node_less)
+    table.sort(folders, node_less)
+
+    return files, folders
+end
+
+
+----------------------------------------------------------------------
+-- Single-folder listing (with cache)
+----------------------------------------------------------------------
+
+local function list_folder(folder_url, opts, callback)
+    opts = opts or {}
+
+    local cached = not opts.force and cache.cache_get(folder_url)
+
+    if cached then
+        mp.add_timeout(0, function()
+            if opts.is_cancelled and opts.is_cancelled() then
+                return
+            end
+
+            callback(true, cached.files, cached.folders, nil)
+        end)
+
+        return nil
+    end
+
+    local handle, start_error
+
+    handle, start_error = http.propfind(folder_url, function(ok, body, status, err)
+        if opts.on_handle then
+            opts.on_handle(handle, true)
+        end
+
+        if opts.is_cancelled and opts.is_cancelled() then
+            return
+        end
+
+        if not ok then
+            callback(false, nil, nil, err or "request failed")
+            return
+        end
+
+        if not body or url.trim(body) == "" then
+            callback(false, nil, nil, "Empty PROPFIND response")
+            return
+        end
+
+        local entries, parse_error = xml.parse_multistatus(body)
+
+        if not entries then
+            callback(false, nil, nil, parse_error)
+            return
+        end
+
+        local files, folders = make_nodes(folder_url, entries)
+
+        cache.cache_set(
+            folder_url,
+            files,
+            folders,
+            opts.persist_cache ~= false
+        )
+        callback(true, files, folders, nil)
+    end)
+
+    if not handle then
+        callback(false, nil, nil, start_error or "Failed to start curl")
+        return nil
+    end
+
+    if opts.on_handle then
+        opts.on_handle(handle, false)
+    end
+
+    return handle
+end
+
+
+----------------------------------------------------------------------
+-- Scheduler
+----------------------------------------------------------------------
+
+local function new_scheduler(limit)
+    return {
+        limit = limit,
+        active = 0,
+        queue = {},
+        head = 1,
+    }
+end
+
+
+local function scheduler_run(scheduler)
+    while scheduler.active < scheduler.limit
+        and scheduler.head <= #scheduler.queue
+    do
+        local task = scheduler.queue[scheduler.head]
+        scheduler.queue[scheduler.head] = nil
+        scheduler.head = scheduler.head + 1
+        scheduler.active = scheduler.active + 1
+
+        local released = false
+
+        local function release()
+            if released then
+                return
+            end
+
+            released = true
+            scheduler.active = scheduler.active - 1
+            scheduler_run(scheduler)
+        end
+
+        local ok, err = pcall(task, release)
+
+        if not ok then
+            release()
+            mp.msg.error("WebDAV scan task error: " .. tostring(err))
+        end
+    end
+
+    if scheduler.head > #scheduler.queue then
+        scheduler.queue = {}
+        scheduler.head = 1
+    end
+end
+
+
+local function scheduler_push(scheduler, task)
+    scheduler.queue[#scheduler.queue + 1] = task
+    scheduler_run(scheduler)
+end
+
+
+local function add_scan_error(context, folder_url, err)
+    if #context.errors >= 20 then
+        return
+    end
+
+    local text = tostring(folder_url) .. " -> " .. tostring(err)
+    context.errors[#context.errors + 1] = text
+    mp.msg.warn("WebDAV scan error: " .. text)
+end
+
+
+----------------------------------------------------------------------
+-- Recursive scan
+----------------------------------------------------------------------
+
+local function start_recursive_scan(force, opts)
+    opts = opts or {}
+
+    local search_text = url.trim(opts.search or "")
+    local search_query = search_text:lower()
+    local is_search = search_query ~= ""
+    local reset = opts.reset ~= false
+
+    state.cancel_work()
+
+    local generation = state.request_generation()
+    local root = url.normalize_folder_url(opts.start_url or o.url)
+    local configured_root = url.normalize_folder_url(o.url)
+
+    if not root or not configured_root then
+        notify("Invalid WebDAV URL.", 5)
+        return
+    end
+
+    local context = {
+        generation = generation,
+        cancelled = false,
+        finished = false,
+        pending = 0,
+        folders_scanned = 0,
+        files = {},
+        file_set = {},
+        folders = {},
+        folder_set = {},
+        visited = {},
+        errors = {},
+        root = root,
+        limit_reached = false,
+        scheduler = new_scheduler(o.max_concurrent),
+        last_progress = 0,
+    }
+
+    state.set_crawl(context)
+    state.set_view(is_search and "search" or "all")
+    state.set_loading(true)
+    state.clear_error()
+    state.clear_errors()
+    state.set_files({})
+    state.set_folders({})
+    state.set_folder_set({})
+    state.set_progress({ folders = 0, files = 0 })
+    state.set_current_url(root)
+    state.set_root_url(configured_root)
+    state.set_pending_select(not is_search)
+
+    if is_search then
+        state.set_search_query(search_text)
+        state.set_search_origin(root)
+    else
+        state.set_search_query("")
+        state.set_search_origin(nil)
+        state.clear_history()
+    end
+
+    local function is_cancelled()
+        return context.cancelled or state.is_stale(generation)
+    end
+
+    local function finish()
+        if context.finished then
+            return
+        end
+
+        context.finished = true
+
+        if is_cancelled() then
+            return
+        end
+
+        state.clear_crawl()
+        state.set_loading(false)
+        state.set_errors(context.errors)
+        state.set_progress({
+            folders = context.folders_scanned,
+            files = #context.files,
+        })
+
+        table.sort(context.files, node_less)
+        table.sort(context.folders, node_less)
+
+        state.set_files(context.files)
+
+        if is_search then
+            state.set_folders(context.folders)
+            state.set_folder_set(context.folder_set)
+            state.clear_error()
+        else
+            state.set_folders({})
+            state.set_folder_set({})
+
+            if #context.files == 0 then
+                state.set_error(context.errors[1] or "No media files found")
+            else
+                state.clear_error()
+            end
+        end
+
+        bus.send_menu(false)
+
+        if is_search then
+            notify(
+                string.format(
+                    "WebDAV: %d match(es) in %d folder(s)",
+                    #context.files + #context.folders,
+                    context.folders_scanned
+                ),
+                3
+            )
+        elseif state.get_error() then
+            notify("WebDAV: " .. state.get_error(), 6)
+        else
+            notify(
+                string.format(
+                    "WebDAV: %d file(s) in %d folder(s)",
+                    #context.files,
+                    context.folders_scanned
+                ),
+                3
+            )
+        end
+
+        mp.msg.info(
+            string.format(
+                "WebDAV %s scan done: %d file(s), %d folder(s), %d result(s), %d error(s)",
+                is_search and "search" or "recursive",
+                #context.files,
+                context.folders_scanned,
+                #context.files + #context.folders,
+                #context.errors
+            )
+        )
+    end
+
+    local function task_done()
+        if context.cancelled then
+            return
+        end
+
+        context.pending = context.pending - 1
+
+        if context.pending <= 0 then
+            finish()
+        end
+    end
+
+    local function push(task)
+        context.pending = context.pending + 1
+
+        scheduler_push(context.scheduler, function(release)
+            local finished = false
+
+            local function done()
+                if finished then
+                    return
+                end
+
+                finished = true
+                release()
+                task_done()
+            end
+
+            if is_cancelled() then
+                done()
+                return
+            end
+
+            local ok, err = pcall(task, done)
+
+            if not ok then
+                mp.msg.error("WebDAV scan task error: " .. tostring(err))
+                done()
+            end
+        end)
+    end
+
+    local function maybe_update_progress()
+        local now = mp.get_time()
+
+        if now - context.last_progress < 1.0 then
+            return
+        end
+
+        context.last_progress = now
+
+        if is_search then
+            -- Show matches as they arrive instead of waiting for the whole
+            -- tree crawl to finish. Large WebDAV libraries can take minutes.
+            table.sort(context.files, node_less)
+            table.sort(context.folders, node_less)
+
+            state.set_files(context.files)
+            state.set_folders(context.folders)
+            state.set_folder_set(context.folder_set)
+        end
+
+        state.set_progress({
+            folders = context.folders_scanned,
+            files = is_search
+                and (#context.files + #context.folders)
+                or #context.files,
+        })
+
+        bus.send_menu(false)
+    end
+
+    local crawl_folder
+
+    crawl_folder = function(folder_url, depth, relative)
+        if is_cancelled() then
+            return
+        end
+
+        local key = url.canonical_url(folder_url)
+
+        if context.visited[key] then
+            return
+        end
+
+        context.visited[key] = true
+
+        if context.folders_scanned + context.pending >= o.max_folders then
+            if not context.limit_reached then
+                context.limit_reached = true
+                add_scan_error(
+                    context,
+                    folder_url,
+                    string.format(
+                        "folder limit (%d) reached",
+                        o.max_folders
+                    )
+                )
+            end
+
+            return
+        end
+
+        push(function(done)
+            list_folder(folder_url, {
+                force = force,
+                -- A recursive scan can visit thousands of folders. Keep those
+                -- listings in memory for this session, but only persist the
+                -- folders the user actually browses to disk.
+                persist_cache = false,
+                is_cancelled = is_cancelled,
+                on_handle = state.track_handle,
+            }, function(ok, files, folders, err)
+                if is_cancelled() then
+                    done()
+                    return
+                end
+
+                context.folders_scanned = context.folders_scanned + 1
+
+                if not ok then
+                    add_scan_error(context, folder_url, err or "request failed")
+                else
+                    for _, node in ipairs(files or {}) do
+                        if not is_search
+                            or node.name:lower():find(search_query, 1, true)
+                        then
+                            local file_key = node.key
+
+                            if not context.file_set[file_key] then
+                                context.file_set[file_key] = true
+
+                                context.files[#context.files + 1] = {
+                                    url = node.url,
+                                    key = file_key,
+                                    name = node.name,
+                                    sort_key = relative ~= ""
+                                        and url.natural_sort_key(
+                                            relative .. "/" .. node.name
+                                        )
+                                        or node.sort_key,
+                                    relative = relative,
+                                    size = node.size,
+                                    modified = node.modified,
+                                }
+                            end
+                        end
+                    end
+
+                    if depth < o.max_depth then
+                        for _, folder in ipairs(folders or {}) do
+                            local child_relative
+
+                            if relative == "" then
+                                child_relative = folder.name
+                            else
+                                child_relative = relative .. "/" .. folder.name
+                            end
+
+                            if is_search
+                                and folder.name:lower():find(
+                                    search_query,
+                                    1,
+                                    true
+                                )
+                            then
+                                local folder_key = folder.key
+
+                                if not context.folder_set[folder_key] then
+                                    context.folder_set[folder_key] = true
+                                    context.folders[#context.folders + 1] = {
+                                        url = folder.url,
+                                        key = folder_key,
+                                        name = folder.name,
+                                        sort_key = url.natural_sort_key(
+                                            child_relative
+                                        ),
+                                        relative = relative,
+                                        is_dir = true,
+                                        modified = folder.modified,
+                                    }
+                                end
+                            end
+
+                            crawl_folder(
+                                folder.url,
+                                depth + 1,
+                                child_relative
+                            )
+                        end
+                    end
+                end
+
+                maybe_update_progress()
+                done()
+            end)
+        end)
+    end
+
+    bus.activate_loading_view(reset)
+    crawl_folder(root, 0, "")
+end
+
+
+M.list_folder = list_folder
+M.new_scheduler = new_scheduler
+M.scheduler_run = scheduler_run
+M.scheduler_push = scheduler_push
+M.add_scan_error = add_scan_error
+M.start_recursive_scan = start_recursive_scan
+
+return M

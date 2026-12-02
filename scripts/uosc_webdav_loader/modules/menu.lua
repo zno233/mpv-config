@@ -1,0 +1,857 @@
+--[[
+Menu rendering, navigation, and search for uosc_webdav_loader.
+
+Builds uosc Menu API items for browse / all / search views, handles folder
+navigation (navigate_to / go_back / refresh / switch_mode), owns `close_menu`,
+and provides the recursive-search entry point.
+]]
+
+local mp = require "mp"
+local msg = require "mp.msg"
+
+local url = require "modules.url"
+local state = require "modules.state"
+local cache = require "modules.cache"
+local scan = require "modules.scan"
+local bus = require "modules.bus"
+local config = require "modules.config"
+
+local M = {}
+
+local o = config.o
+
+local MENU_TYPE = state.MENU_TYPE
+local COMMAND_PREFIX = state.COMMAND_PREFIX
+
+local AUDIO_EXTENSIONS = {
+    mp3 = true, flac = true, aac = true, ogg = true, m4a = true,
+    wav = true, opus = true, wma = true, ape = true, alac = true,
+    dts = true, ac3 = true, mka = true,
+}
+
+local IMAGE_EXTENSIONS = {
+    jpg = true, jpeg = true, png = true, webp = true, gif = true,
+    bmp = true, avif = true,
+}
+
+
+-- Show an OSD message and log it to the console for observability.
+local function notify(text, duration)
+    mp.osd_message(text, duration or 3)
+    msg.info(text)
+end
+
+
+----------------------------------------------------------------------
+-- Item helpers
+----------------------------------------------------------------------
+
+local function media_icon(node_url)
+    local extension = url.get_extension(node_url)
+
+    if AUDIO_EXTENSIONS[extension] then
+        return "music_note"
+    end
+
+    if IMAGE_EXTENSIONS[extension] then
+        return "image"
+    end
+
+    return "movie"
+end
+
+
+local function item_hint(node, include_relative)
+    local parts = {}
+
+    if include_relative and node.relative and node.relative ~= "" then
+        parts[#parts + 1] = url.truncated_utf8(node.relative, 48)
+    end
+
+    local size = url.format_size(node.size)
+
+    if size then
+        parts[#parts + 1] = size
+    end
+
+    local date = url.format_date(node.modified)
+
+    if date and not include_relative then
+        parts[#parts + 1] = date
+    end
+
+    if #parts == 0 then
+        return nil
+    end
+
+    return table.concat(parts, " · ")
+end
+
+
+local function file_actions(node)
+    -- `build_node` / `sanitize_cached_nodes` always set `node.key`; no need to
+    -- re-canonicalize on every menu rebuild.
+    local added = state.is_added(node.url)
+    local selected = state.is_selected(node.url)
+
+    return {
+        {
+            name = "play",
+            icon = "play_arrow",
+            label = "Play",
+        },
+        {
+            name = "queue",
+            icon = added and "playlist_add_check" or "playlist_add",
+            label = added and "Already in playlist" or "Add to playlist",
+        },
+        {
+            name = "select",
+            icon = selected
+                and "check_box"
+                or "check_box_outline_blank",
+            label = selected and "Deselect" or "Select",
+        },
+    }
+end
+
+
+local function file_item(node, include_relative)
+    return {
+        title = node.name,
+        icon = media_icon(node.url),
+        hint = item_hint(node, include_relative),
+        value = node.url,
+        actions = file_actions(node),
+        keep_open = true,
+    }
+end
+
+
+----------------------------------------------------------------------
+-- Menu close
+----------------------------------------------------------------------
+
+-- uosc emits one `close` callback for every menu it closes. Track how many
+-- of those we caused ourselves (open-menu replacement or close-menu), so a
+-- late close event cannot tear down the next menu.
+local function close_menu()
+    if not state.is_open() then
+        return
+    end
+
+    if state.is_menu_opened() then
+        state.inc_pending_closes()
+    end
+
+    state.cancel_work()
+
+    cache.close_cleanup(state.get_current_url())
+
+    mp.commandv("script-message-to", "uosc", "close-menu", MENU_TYPE)
+
+    state.reset_browser_state()
+end
+
+
+----------------------------------------------------------------------
+-- Navigation
+----------------------------------------------------------------------
+
+local function navigate_to(folder_url, opts)
+    opts = opts or {}
+
+    folder_url = url.normalize_folder_url(folder_url)
+
+    if not folder_url then
+        notify("Invalid folder URL.", 5)
+        return
+    end
+
+    local push_history = opts.push_history ~= false
+    local force = opts.force == true
+    local is_refresh = state.get_view() == "browse"
+        and state.get_current_url()
+        and url.same_url(state.get_current_url(), folder_url)
+
+    if push_history
+        and state.get_current_url()
+        and not url.same_url(state.get_current_url(), folder_url)
+    then
+        state.push_history(state.get_current_url())
+    end
+
+    state.cancel_work()
+
+    local generation = state.request_generation()
+
+    state.set_view("browse")
+    state.set_loading(true)
+    state.clear_error()
+    state.clear_errors()
+    state.set_progress(nil)
+    state.set_search_query("")
+    state.set_search_origin(nil)
+
+    if not is_refresh then
+        state.set_pending_select(true)
+    end
+
+    state.set_current_url(folder_url)
+    state.set_root_url(url.normalize_folder_url(o.url) or folder_url)
+
+    bus.activate_loading_view(not is_refresh)
+
+    scan.list_folder(folder_url, {
+        force = force,
+        is_cancelled = function()
+            return state.is_stale(generation)
+        end,
+        on_handle = state.track_handle,
+    }, function(ok, files, folders, err)
+        if state.is_stale(generation) then
+            return
+        end
+
+        state.set_loading(false)
+
+        if not ok then
+            if opts.fallback and not url.same_url(folder_url, opts.fallback) then
+                mp.msg.warn(
+                    string.format(
+                        "Saved WebDAV folder is unavailable (%s): %s",
+                        folder_url,
+                        tostring(err or "request failed")
+                    )
+                )
+                notify(
+                    "WebDAV: saved folder unavailable; opened root.",
+                    4
+                )
+                navigate_to(opts.fallback, {
+                    push_history = false,
+                    force = false,
+                })
+                return
+            end
+
+            state.set_error(tostring(err or "Folder scan failed"))
+            state.set_files({})
+            state.set_folders({})
+            state.set_folder_set({})
+
+            mp.msg.error(
+                string.format(
+                    "WebDAV folder scan failed for %s: %s",
+                    folder_url,
+                    state.get_error()
+                )
+            )
+
+            bus.send_menu(false)
+            notify("WebDAV: " .. state.get_error(), 6)
+            return
+        end
+
+        state.set_files(files or {})
+        state.set_folders(folders or {})
+        state.set_folder_set({})
+
+        local new_folder_set = {}
+        for _, node in ipairs(state.get_folders()) do
+            new_folder_set[node.key] = true
+        end
+        state.set_folder_set(new_folder_set)
+
+        state.set_progress(nil)
+
+        bus.send_menu(false)
+        cache.remember_directory(folder_url)
+
+        local folders_list = state.get_folders()
+        local files_list = state.get_files()
+
+        mp.msg.info(
+            string.format(
+                "WebDAV folder loaded: %s (%d folders, %d files)",
+                folder_url,
+                #folders_list,
+                #files_list
+            )
+        )
+    end)
+end
+
+
+local function go_back()
+    if state.get_view() == "search" then
+        local origin = state.get_search_origin()
+            or state.get_root_url()
+            or url.normalize_folder_url(o.url)
+
+        if origin then
+            navigate_to(origin, { push_history = false })
+        else
+            close_menu()
+        end
+
+        return
+    end
+
+    if state.is_loading() and state.get_view() == "all" then
+        -- A recursive scan is running; abort it and return to folder mode.
+        navigate_to(state.get_root_url(), { push_history = false })
+        return
+    end
+
+    if state.get_view() == "all" then
+        navigate_to(state.get_root_url(), { push_history = false })
+        return
+    end
+
+    if #state.get_history() > 0 then
+        local previous = state.pop_history()
+
+        navigate_to(previous, { push_history = false })
+        return
+    end
+
+    local parent = url.parent_folder_url(state.get_current_url())
+
+    if parent
+        and not url.same_url(parent, state.get_current_url())
+        and url.is_within_root(parent, state.get_root_url())
+    then
+        navigate_to(parent, { push_history = false })
+        return
+    end
+
+    close_menu()
+end
+
+
+local function refresh_current()
+    if state.get_view() == "search" then
+        if state.get_search_query() ~= "" then
+            scan.start_recursive_scan(true, {
+                search = state.get_search_query(),
+                start_url = state.get_search_origin(),
+                reset = false,
+            })
+        else
+            bus.send_menu(false)
+        end
+    elseif state.get_view() == "all" then
+        scan.start_recursive_scan(true)
+    else
+        navigate_to(state.get_current_url(), {
+            push_history = false,
+            force = true,
+        })
+    end
+end
+
+
+local function switch_mode()
+    if state.get_view() == "all" or state.get_view() == "search" then
+        navigate_to(
+            state.get_root_url() or url.normalize_folder_url(o.url),
+            { push_history = false }
+        )
+    else
+        scan.start_recursive_scan(false)
+    end
+end
+
+
+----------------------------------------------------------------------
+-- Search
+----------------------------------------------------------------------
+
+local function open_search_view()
+    local origin = state.get_current_url()
+        or state.get_root_url()
+        or url.normalize_folder_url(o.url)
+
+    if not origin then
+        notify("Invalid WebDAV URL.", 5)
+        return
+    end
+
+    state.cancel_work()
+
+    state.set_view("search")
+    state.set_search_query("")
+    state.set_search_origin(origin)
+    state.set_current_url(origin)
+    state.set_root_url(url.normalize_folder_url(o.url) or origin)
+    state.set_loading(false)
+    state.set_files({})
+    state.set_folders({})
+    state.set_folder_set({})
+    state.clear_errors()
+    state.clear_error()
+    state.set_progress(nil)
+    state.set_pending_select(false)
+
+    bus.send_menu(true)
+end
+
+
+local function handle_search(query)
+    if not state.is_open() then
+        return
+    end
+
+    query = url.trim(query or "")
+
+    -- update-menu preserves the palette query. Do not restart the same search
+    -- when uosc re-emits it after a menu refresh.
+    if state.get_view() == "search" and query == state.get_search_query() then
+        return
+    end
+
+    local origin = (state.get_view() == "search" and state.get_search_origin())
+        or state.get_current_url()
+        or state.get_root_url()
+        or url.normalize_folder_url(o.url)
+
+    if not origin then
+        notify("Invalid WebDAV URL.", 5)
+        return
+    end
+
+    state.set_search_query(query)
+
+    if query == "" then
+        if state.get_view() == "search" then
+            navigate_to(origin, { push_history = false })
+        else
+            bus.send_menu(false)
+        end
+
+        return
+    end
+
+    scan.start_recursive_scan(false, {
+        search = query,
+        start_url = origin,
+        reset = false,
+    })
+end
+
+
+----------------------------------------------------------------------
+-- Menu data (build_menu_data)
+----------------------------------------------------------------------
+
+-- These locals are reset on every call to build_menu_data so the menu is
+-- rebuilt from scratch each time uosc requests an update.
+local function build_menu_data()
+    local items = {}
+    local first_content = nil
+    local truncated_count = 0
+    local total_content = 0
+
+    local function push_item(item)
+        items[#items + 1] = item
+        if not first_content then
+            first_content = #items
+        end
+    end
+
+    local function check_limit(added, limit, total_content_val)
+        if limit > 0 and added >= limit then
+            truncated_count = total_content_val - added
+            return true
+        end
+        return false
+    end
+
+    local function finalize_limit(added, limit, total_content_val)
+        if truncated_count == 0 and limit > 0 and added >= limit and total_content_val > added then
+            truncated_count = total_content_val - added
+        end
+    end
+
+    local function build_all_content()
+        total_content = #state.get_files()
+        local limit = o.max_items
+
+        for index, node in ipairs(state.get_files()) do
+            if limit > 0 and index > limit then
+                truncated_count = #state.get_files() - limit
+                break
+            end
+
+            push_item(file_item(node, true))
+        end
+    end
+
+    local function build_search_content()
+        total_content = #state.get_folders() + #state.get_files()
+        local limit = o.max_items
+        local added = 0
+
+        for _, node in ipairs(state.get_folders()) do
+            if check_limit(added, limit, total_content) then
+                break
+            end
+
+            push_item({
+                title = node.name,
+                icon = "folder",
+                hint = node.relative and node.relative ~= ""
+                    and url.truncated_utf8(node.relative, 48)
+                    or "Folder",
+                value = node.url,
+                keep_open = true,
+            })
+
+            added = added + 1
+        end
+
+        finalize_limit(added, limit, total_content)
+
+        if not (limit > 0 and added >= limit) then
+            for _, node in ipairs(state.get_files()) do
+                if check_limit(added, limit, total_content) then
+                    break
+                end
+
+                push_item(file_item(node, true))
+                added = added + 1
+            end
+        end
+    end
+
+    local function build_browse_content()
+        local parent = url.parent_folder_url(state.get_current_url())
+
+        if parent
+            and url.is_within_root(parent, state.get_root_url())
+            and not url.same_url(parent, state.get_current_url())
+        then
+            items[#items + 1] = {
+                title = "..",
+                icon = "arrow_upward",
+                hint = "Backspace",
+                value = COMMAND_PREFIX .. "up",
+                keep_open = true,
+            }
+        end
+
+        total_content = #state.get_folders() + #state.get_files()
+        local limit = o.max_items
+        local added = 0
+
+        for _, node in ipairs(state.get_folders()) do
+            if check_limit(added, limit, total_content) then
+                break
+            end
+
+            push_item({
+                title = node.name,
+                icon = "folder",
+                hint = "Folder",
+                value = node.url,
+                keep_open = true,
+            })
+
+            added = added + 1
+        end
+
+        finalize_limit(added, limit, total_content)
+
+        if not (limit > 0 and added >= limit) then
+            for _, node in ipairs(state.get_files()) do
+                if check_limit(added, limit, total_content) then
+                    break
+                end
+
+                push_item(file_item(node, false))
+                added = added + 1
+            end
+        end
+
+        if not first_content then
+            -- If the folder is empty, select ".." so Enter/Backspace is useful.
+            for index, item in ipairs(items) do
+                if item.value == COMMAND_PREFIX .. "up" then
+                    first_content = index
+                    break
+                end
+            end
+        end
+    end
+
+    local mode_is_all = state.get_view() == "all"
+    local mode_is_search = state.get_view() == "search"
+    -- Compute once; reused for the header button and the footnote.
+    local selected_count = state.selection_count()
+
+    -- Build utility/header items (mode-dependent) -------------------
+    local function build_header_items()
+        if mode_is_search then
+            push_item({
+                title = "Back to folder",
+                icon = "arrow_back",
+                value = COMMAND_PREFIX .. "up",
+                keep_open = true,
+            })
+        else
+            push_item({
+                title = mode_is_all
+                    and "Browse folders"
+                    or "Scan all files (recursive)",
+                icon = mode_is_all and "folder_open" or "manage_search",
+                value = COMMAND_PREFIX .. "mode",
+                keep_open = true,
+            })
+
+            -- Keep the search entry where the old button was. Typing
+            -- anywhere starts the search; activating the entry focuses it
+            -- for mouse users.
+            push_item({
+                title = "Search all files…",
+                icon = "search",
+                value = COMMAND_PREFIX .. "search",
+                keep_open = true,
+            })
+        end
+
+        if selected_count > 0 then
+            push_item({
+                title = string.format(
+                    "Add %d selected file(s)",
+                    selected_count
+                ),
+                icon = "playlist_add_check",
+                value = COMMAND_PREFIX .. "add-selected",
+                keep_open = true,
+            })
+        end
+
+        push_item({
+            title = state.is_loading()
+                and (state.get_view() == "browse" and "Refreshing…" or "Scanning…")
+                or "Refresh",
+            icon = state.is_loading() and "spinner" or "refresh",
+            value = COMMAND_PREFIX .. "refresh",
+            keep_open = true,
+        })
+
+        push_item({
+            title = "",
+            separator = true,
+            selectable = false,
+            muted = true,
+        })
+    end
+
+    -- Build status / empty-state items ------------------------------
+    local function build_status_items()
+        if state.is_loading() and #items == header_count then
+            push_item({
+                title = mode_is_search
+                    and "Searching WebDAV…"
+                    or "Scanning WebDAV…",
+                icon = "spinner",
+                value = "ignore",
+                muted = true,
+                selectable = false,
+            })
+        elseif not state.is_loading() and total_content == 0 then
+            if state.get_error() then
+                push_item({
+                    title = "Scan failed",
+                    icon = "error",
+                    hint = url.truncated_utf8(state.get_error(), 72),
+                    value = COMMAND_PREFIX .. "refresh",
+                    active = true,
+                })
+
+                first_content = #items
+            elseif mode_is_search then
+                if state.get_search_query() == "" then
+                    push_item({
+                        title = "Type to search WebDAV…",
+                        icon = "search",
+                        muted = true,
+                        selectable = false,
+                        value = "ignore",
+                    })
+                else
+                    push_item({
+                        title = string.format(
+                            "No matches for \"%s\"",
+                            url.truncated_utf8(state.get_search_query(), 48)
+                        ),
+                        icon = "search_off",
+                        muted = true,
+                        selectable = false,
+                        value = "ignore",
+                    })
+                end
+            else
+                push_item({
+                    title = mode_is_all
+                        and "No media files found"
+                        or "This folder is empty",
+                    icon = "inbox",
+                    muted = true,
+                    selectable = false,
+                    value = "ignore",
+                })
+            end
+        end
+
+        if #state.get_errors() > 0 then
+            push_item({
+                title = string.format(
+                    "%d folder(s) failed to scan (see console)",
+                    #state.get_errors()
+                ),
+                icon = "warning",
+                muted = true,
+                selectable = false,
+                value = "ignore",
+            })
+        end
+    end
+
+    -- Build footnote text lines -------------------------------------
+    local function build_footnote()
+        local footnote = {}
+
+        if state.is_loading() then
+            local progress = state.get_progress()
+
+            if progress then
+                footnote[#footnote + 1] = string.format(
+                    mode_is_search
+                        and "Searching… %d folder(s), %d match(es)"
+                        or "Scanning… %d folder(s), %d file(s)",
+                    progress.folders or 0,
+                    progress.files or 0
+                )
+            else
+                footnote[#footnote + 1] = mode_is_search
+                    and "Searching…"
+                    or "Scanning…"
+            end
+        elseif mode_is_search then
+            if state.get_search_query() == "" then
+                footnote[#footnote + 1] = "Search the current folder and subfolders"
+            else
+                local progress = state.get_progress()
+                local scanned = progress and progress.folders or 0
+
+                footnote[#footnote + 1] = string.format(
+                    "%d folder(s) scanned · %d result(s)",
+                    scanned,
+                    #state.get_folders() + #state.get_files()
+                )
+            end
+        elseif mode_is_all then
+            local progress = state.get_progress()
+            local scanned = progress and progress.folders or 0
+
+            footnote[#footnote + 1] = string.format(
+                "%d folder(s) scanned · %d file(s)",
+                scanned,
+                #state.get_files()
+            )
+        else
+            footnote[#footnote + 1] = string.format(
+                "%d folder(s) · %d file(s)",
+                #state.get_folders(),
+                #state.get_files()
+            )
+        end
+
+        if selected_count > 0 then
+            footnote[#footnote + 1] = string.format("%d selected", selected_count)
+        end
+
+        if truncated_count > 0 then
+            footnote[#footnote + 1] = string.format(
+                "showing %d item(s); %d hidden",
+                o.max_items,
+                truncated_count
+            )
+        end
+
+        if state.get_error() and not state.is_loading() then
+            footnote[#footnote + 1] = url.truncated_utf8(state.get_error(), 64)
+        end
+
+        return footnote
+    end
+
+    build_header_items()
+
+    local header_count = #items
+
+    -- Content -------------------------------------------------------
+    if mode_is_all then
+        build_all_content()
+    elseif mode_is_search then
+        build_search_content()
+    else
+        build_browse_content()
+    end
+
+    -- Status / empty states ----------------------------------------
+    build_status_items()
+
+    -- Footnote ------------------------------------------------------
+    local footnote = build_footnote()
+
+    local menu_title
+
+    if mode_is_all then
+        menu_title = "WebDAV · all files"
+    elseif mode_is_search then
+        -- uosc uses a palette menu's title as the empty search placeholder.
+        menu_title = url.display_path(
+            state.get_search_origin() or state.get_current_url() or ""
+        )
+    else
+        menu_title = "WebDAV · " .. url.display_path(state.get_current_url() or "")
+    end
+
+    return {
+        type = MENU_TYPE,
+        title = menu_title,
+        footnote = table.concat(footnote, " · "),
+        -- An empty search view uses the palette so its placeholder can show
+        -- the current path. An active search switches back to on_demand.
+        search_style = mode_is_search
+            and state.get_search_query() == ""
+            and "palette"
+            or "on_demand",
+        on_search = "callback",
+        search_debounce = 300,
+        keep_open = true,
+        item_actions_place = "outside",
+        callback = { mp.get_script_name(), "webdav-event" },
+        items = items,
+    }, first_content
+end
+
+
+M.close_menu = close_menu
+M.navigate_to = navigate_to
+M.go_back = go_back
+M.refresh_current = refresh_current
+M.switch_mode = switch_mode
+M.open_search_view = open_search_view
+M.handle_search = handle_search
+M.build_menu_data = build_menu_data
+M.file_item = file_item
+M.file_actions = file_actions
+M.item_hint = item_hint
+M.media_icon = media_icon
+
+return M
