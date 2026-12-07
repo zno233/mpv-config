@@ -37,6 +37,10 @@ local function trim(value)
     return text
 end
 
+local function escape_pattern(value)
+    return (tostring(value):gsub('[%^%$%(%)%%%.%[%]%*%+%-%?]', '%%%1'))
+end
+
 local function short_commit(commit)
     return commit and commit:sub(1, 8) or 'unknown'
 end
@@ -49,7 +53,7 @@ local function ass_escape(value)
     return text
 end
 
-local root = trim(mp.command_native({ 'expand-path', '~~/' })):gsub('/+$', '')
+local root = trim(mp.command_native({ 'expand-path', '~~/' })):gsub('[/\\]+$', '')
 local store = join(root, '.manager')
 local backup_store = join(store, 'backups')
 local staging_store = join(store, 'staging')
@@ -345,13 +349,16 @@ local function filter_staging(staging, source)
 end
 
 local function safe_relative(path)
-    return type(path) == 'string'
-        and path ~= ''
-        and not path:match('^/')
-        and path ~= '..'
-        and not path:match('^%.%./')
-        and not path:match('/%.%./')
-        and not path:match('/%.%.$')
+    if type(path) ~= 'string' or path == '' then return false end
+    -- Treat `/` and `\` as separators so the same manager.json validates the
+    -- same way on every platform (notably Windows relative paths).
+    local normalized = path:gsub('\\', '/')
+    return normalized ~= '..'
+        and not normalized:match('^/')
+        and not normalized:match('^%a:/')
+        and not normalized:match('^%.%./')
+        and not normalized:match('/%.%./')
+        and not normalized:match('/%.%.$')
 end
 
 local function valid_url(url)
@@ -746,7 +753,7 @@ local function replace_source(source, mirror, head, state, index, total)
     if not saved then say('warn', source.name .. ': could not save state: ' .. save_error) end
 
     local detail = 'updated to ' .. short_commit(head)
-    if backup then detail = detail .. '; backup: ' .. backup:gsub('^' .. root .. '/', '~~/') end
+    if backup then detail = detail .. '; backup: ' .. backup:gsub('^' .. escape_pattern(root) .. '/', '~~/') end
     show_progress(index, total, source.name, detail, 1, 'green')
     return true, detail, 'updated'
 end

@@ -82,19 +82,17 @@ local function set_option(name, value)
     end
 end
 
--- Find a "Fonts" directory under a single path
+-- Find a "Fonts" directory under a single path.  Read the directory once and
+-- compare names case-insensitively, rather than probing two fixed spellings.
 local function find_fonts_dir(path)
-    local fonts_path = utils.join_path(path, FONTS_DIR_NAME)
-    local meta, meta_error = utils.file_info(fonts_path)
-    if meta and meta.is_dir then
-        msg.trace("Match found")
-        return fonts_path
-    else
-        fonts_path = utils.join_path(path, FONTS_DIR_NAME:lower())
-        local fmeta, fmeta_error = utils.file_info(fonts_path)
-        if fmeta and fmeta.is_dir then
-            msg.trace("Match found")
-            return fonts_path
+    local dirs = utils.readdir(path, "dirs")
+    if dirs then
+        local wanted = FONTS_DIR_NAME:lower()
+        for _, name in ipairs(dirs) do
+            if name:lower() == wanted then
+                msg.trace("Match found")
+                return utils.join_path(path, name)
+            end
         end
     end
     msg.trace("No match found")
@@ -103,14 +101,20 @@ end
 -- "on_load" hook callback for when a file is about to be loaded.
 local function on_load()
     local path = mp.get_property("path")
+    if not path then
+        return
+    end
     if isdir(path) then
         msg.debug("Playing 'file' is actually a directory -- skipping")
         return
     end
 
     local path_dir = utils.split_path(path)
-    -- Cosmetic nitpicking: That trailing "/" just looks annoying to me
-    path_dir = path_dir:gsub("(.)/+$", "%1")
+    if not path_dir then
+        return
+    end
+    -- Cosmetic nitpicking: That trailing separator just looks annoying to me
+    path_dir = path_dir:gsub("(.)[/\\]+$", "%1")
 
     msg.debug(string.format("Searching %q for fonts directory", path_dir))
     local fonts_dir = find_fonts_dir(path_dir)

@@ -87,11 +87,13 @@ function utf8_substring(str, indexStart, indexEnd)
     local index = 1
     local substr = ""
     for _, char in utf8_iter(str) do
-        if indexStart <= index and index <= indexEnd then
-            local width = #char > 2 and 2 or 1
-            index = index + width
+        if index > indexEnd then
+            break
+        end
+        if index >= indexStart then
             substr = substr .. char
         end
+        index = index + (#char > 2 and 2 or 1)
     end
     return substr, index
 end
@@ -104,12 +106,15 @@ function jaro(s1, s2)
     local m = 0;
     local t = 0;
 
-    for i = 0, #s1, 1 do
-        local start = math.max(0, i - match_window)
-        local final = math.min(i + match_window + 1, #s2)
+    -- s1/s2 come from utf8_to_table(), which is 1-indexed.  The algorithm
+    -- must not touch index 0 (nil), otherwise it invents a match and skews
+    -- the similarity for every pair of filenames.
+    for i = 1, #s1 do
+        local start = math.max(1, i - match_window)
+        local final = math.min(i + match_window, #s2)
 
-        for k = start, final, 1 do
-            if not (matches2[k] or s1[i] ~= s2[k]) then
+        for k = start, final do
+            if not matches2[k] and s1[i] == s2[k] then
                 matches1[i] = true
                 matches2[k] = true
                 m = m + 1
@@ -122,8 +127,8 @@ function jaro(s1, s2)
         return 0.0
     end
 
-    local k = 0
-    for i = 0, #s1, 1 do
+    local k = 1
+    for i = 1, #s1 do
         if matches1[i] then
             while not matches2[k] do
                 k = k + 1
@@ -156,8 +161,8 @@ function jaro_winkler_distance(s1, s2)
 
     local d = jaro(s1, s2)
     local p = 0.1
-    local l = 0;
-    while (s1[l] == s2[l] and l < 4) do
+    local l = 0
+    while l < 4 and s1[l + 1] and s1[l + 1] == s2[l + 1] do
         l = l + 1
     end
 
@@ -219,7 +224,9 @@ function is_same_series(path1, path2)
         return true
     end
 
-    local threshold = 0.8
+    -- Keep this strict: Jaro-Winkler gives a high score to unrelated names
+    -- that share a prefix (e.g. movie sequels).
+    local threshold = 0.9
     local similarity = jaro_winkler_distance(filename1, filename2)
     if similarity > threshold then
         return true
@@ -253,6 +260,27 @@ function remove_deleted()
     end
 end
 
+local function sanitize_items(items)
+    if type(items) ~= "table" then
+        return {}
+    end
+    local result = {}
+    for _, item in ipairs(items) do
+        if type(item) == "table"
+            and type(item.title) == "string"
+            and type(item.value) == "table"
+            and type(item.value[1]) == "string"
+            and type(item.value[2]) == "string" then
+            result[#result + 1] = {
+                title = item.title,
+                hint = type(item.hint) == "string" and item.hint or "",
+                value = item.value,
+            }
+        end
+    end
+    return result
+end
+
 function read_json(force)
     if o.reduce_io and not force then
         return
@@ -272,7 +300,7 @@ function read_json(force)
     local json = json_file:read("*all")
     json_file:close()
 
-    menu.items = utils.parse_json(json) or {}
+    menu.items = sanitize_items(utils.parse_json(json))
     remove_deleted()
 end
 
@@ -280,11 +308,30 @@ function write_json(force)
     if o.reduce_io and not force then
         return
     end
-    local json_file = io.open(path, "w")
-    if not json_file then return end
-
     local json = utils.format_json(menu.items)
 
+    -- Write through a temporary file so an interrupted write cannot leave a
+    -- truncated recent.json behind. Fall back to a direct write on platforms
+    -- where rename cannot replace an existing file (e.g. Windows).
+    local tmp = path .. ".tmp." .. tostring(utils.getpid())
+    local json_file = io.open(tmp, "w")
+    if json_file then
+        json_file:write(json)
+        json_file:close()
+        if os.rename(tmp, path) then
+            if dyn_menu.ready then
+                update_dyn_menu_items()
+            end
+            return
+        end
+        os.remove(tmp)
+    end
+
+    json_file = io.open(path, "w")
+    if not json_file then
+        mp.msg.warn("recentmenu: cannot write " .. path)
+        return
+    end
     json_file:write(json)
     json_file:close()
 
@@ -330,6 +377,10 @@ function append_item(fpath, title, hint)
 end
 
 function remove_item(index)
+    index = tonumber(index)
+    if not index or index < 1 or index > #menu.items then
+        return
+    end
     table.remove(menu.items, index)
     local json = utils.format_json(clip_uosc_menu_item(menu))
     mp.commandv('script-message-to', 'uosc', 'update-menu', json)
@@ -359,7 +410,10 @@ function open_menu_select()
         prompt = menu.title .. ':',
         items = item_titles,
         submit = function(id)
-            mp.commandv(unpack(item_values[id]))
+            local value = item_values[tonumber(id)]
+            if value then
+                mp.commandv(unpack(value))
+            end
         end,
     })
 end
@@ -368,13 +422,17 @@ function open_menu()
     read_json()
     if uosc_available then
         open_menu_uosc()
-    elseif input_available then
+    elseif input_available and input.select then
         open_menu_select()
     elseif command_palette_available then
         open_menu_command_palette()
     else
         mp.msg.warn("No menu providers available")
     end
+end
+
+local function quote_command_arg(value)
+    return '"' .. tostring(value):gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("\n", " ") .. '"'
 end
 
 function update_dyn_menu_items()
@@ -386,7 +444,7 @@ function update_dyn_menu_items()
     for _, item in ipairs(menu_items) do
         submenu[#submenu + 1] = {
             title = string.format("%s\t%s", utf8_substring(item.title, 1, o.width), item.hint),
-            cmd = string.format("%s \"%s\"", item.value[1], item.value[2]:gsub("\\", "\\\\")),
+            cmd = string.format("%s %s", item.value[1], quote_command_arg(item.value[2])),
         }
     end
     dyn_menu.submenu = submenu
@@ -407,6 +465,8 @@ function on_load()
     if not fpath then return end
     if not is_protocol(fpath) then fpath = normalize(fpath) end
     local _, filename, extension = split_path(fpath)
+    filename = filename or fpath
+    extension = extension or ""
     local title = mp.get_property("media-title")
     if title then
         title = title:gsub('%.([^%./]+)$', '')
@@ -423,7 +483,9 @@ function on_load()
         then
             return
         end
-        hint = scheme .. " | " .. hint
+        if scheme then
+            hint = scheme .. " | " .. hint
+        end
     else
         if not title or #utf8_to_table(title) < #utf8_to_table(filename) then
             title = filename
@@ -469,9 +531,14 @@ mp.register_script_message('uosc-version', function()
 end)
 mp.register_script_message('uosc-callback', function(json)
     local event = utils.parse_json(json)
+    if type(event) ~= "table" then
+        return
+    end
 
     if event.type == "activate" and not event.action then
-        mp.command_native(event.value)
+        if type(event.value) == "table" then
+            mp.command_native(event.value)
+        end
         mp.commandv('script-message-to', 'uosc', 'close-menu', menu.type)
         return
     end
@@ -482,7 +549,10 @@ mp.register_script_message('uosc-callback', function(json)
     end
 
     if event.type == "key" and event.id == "del" then
-        remove_item(event.selected_item.index)
+        local selected = event.selected_item
+        if type(selected) == "table" then
+            remove_item(selected.index)
+        end
         return
     end
 end)

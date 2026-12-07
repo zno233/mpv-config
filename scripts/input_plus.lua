@@ -123,6 +123,9 @@ local function incompat_check(full_str, tar_major, tar_minor, tar_patch)
     major = tonumber(major)
     minor = tonumber(minor)
     patch = tonumber(patch or 0)
+    if not major then
+        return true
+    end
     if major < tar_major then
         return true
     elseif major == tar_major then
@@ -170,7 +173,7 @@ local prop_tmp = ""
 local osm = mp.create_osd_overlay("ass-events")
 local osm_showing = false
 local osm_timer = nil
-local style_generic = "{\\rDefault\\fnConsolas\\fs20\\blur1\\bord2\\1c&HFFFFFF\\3c&H000000}"
+local style_generic = "{\\rDefault\\fnmonospace\\fs20\\blur1\\bord2\\1c&HFFFFFF\\3c&H000000}"
 
 local marked_aid_A = nil
 local marked_aid_B = nil
@@ -215,6 +218,9 @@ local show_page = 0
 --
 
 function adevicelist_pre(start)
+    if not adevicelist[start] then
+        return
+    end
     mp.set_property("audio-device", adevicelist[start].name)
     adevicelist[start].description = "■ " .. adevicelist[start].description
     local adevice_content = tostring("音频输出设备：\n")
@@ -230,12 +236,18 @@ function adevicelist_pre(start)
 end
 
 function adevicelist_pass(start, fin, step)
+    local count = #adevicelist
+    if not adevicelist[start] then
+        return
+    end
     while start ~= fin + step do
         if string.find(mp.get_property_native("audio-device"), adevicelist[start].name, 1, true) then
-            while true do
+            -- Bound the search: if no device matches target_ao, an unbounded
+            -- loop would freeze mpv.
+            for _ = 1, count do
                 if start + step == 0 then
-                    start = #adevicelist + 1
-                elseif start + step == #adevicelist + 1 then
+                    start = count + 1
+                elseif start + step == count + 1 then
                     start = 0
                 end
                 start = start + step
@@ -244,12 +256,17 @@ function adevicelist_pass(start, fin, step)
                     return
                 end
             end
+            return
         end
         start = start + step
     end
 end
 
 function adevicelist_fin(start, fin, step, dynamic)
+    if not adevicelist or #adevicelist == 0 then
+        mp.osd_message("没有可用的音频输出设备", 1)
+        return
+    end
     if dynamic then
         target_ao = ""
     else
@@ -307,7 +324,6 @@ function chapter_seek_force(step, nat, uosc)
                     return
                 else
                     local chapter_act2 = mp.get_property_number("chapters", 0) - 1
-                    print(chapter_act2)
                     if chapter_act2 <= 0 then
                         return
                     else
@@ -361,7 +377,7 @@ local function posix_file_dialog(multiple, title)
             table.insert(args, '--multiple'); table.insert(args, '--separator=\n')
         end
         res = mp.utils.subprocess({ args = args, cancellable = false })
-        if res.status ~= 0 then
+        if not res or res.status ~= 0 then
             args = { 'kdialog', '--getopenfilename' }
             if multiple then
                 table.insert(args, '--multiple'); table.insert(args, ' ')
@@ -441,7 +457,7 @@ function import_url()
             args = { 'zenity', '--entry', '--title=打开', '--text=输入地址:', '--entry-text=https://' },
             cancellable = false,
         })
-        if res.status ~= 0 then
+        if not res or res.status ~= 0 then
             res = mp.utils.subprocess({
                 args = { 'kdialog', '--inputbox', '输入地址:', 'https://' },
                 cancellable = false,
@@ -532,16 +548,26 @@ end
 
 function info_get()
     local conf_dir = mp.get_property_bool("config") and mp.command_native({ "expand-path", "~~/" }) or "no"
-    local osd_dims = mp.get_property_native("osd-dimensions")
-    local w_s, h_s = osd_dims["w"] - osd_dims["ml"] - osd_dims["mr"], osd_dims["h"] - osd_dims["mt"] - osd_dims["mb"]
-    local cur_name = mp.get_property_osd("media-title") or mp.get_property_osd("filename")
-    local vid_params = mp.get_property_native("video-params") or "..."
+    local osd_dims = mp.get_property_native("osd-dimensions") or {}
+    local w_s = (osd_dims["w"] or 0) - (osd_dims["ml"] or 0) - (osd_dims["mr"] or 0)
+    local h_s = (osd_dims["h"] or 0) - (osd_dims["mt"] or 0) - (osd_dims["mb"] or 0)
+    local cur_name = mp.get_property_osd("media-title") or mp.get_property_osd("filename") or ""
+    local vid_params = mp.get_property_native("video-params") or {}
     local w_raw, h_raw, pix_fmt, color_lv = vid_params["w"] or 0, vid_params["h"] or 0,
         vid_params["hw-pixelformat"] or vid_params["pixelformat"] or "...", vid_params["colorlevels"] or "..."
     local fps_o, fps_t = string.format("%0.3f", mp.get_property_number("container-fps", 0)),
         string.format("%0.3f", mp.get_property_number("estimated-vf-fps", 0))
     local bitrateV, bitrateA = mp.get_property_number("video-bitrate", 0) / 1000,
         mp.get_property_number("audio-bitrate", 0) / 1000
+    local glsl_shaders = (mp.get_property_osd("glsl-shaders") or "")
+        :gsub(":\\", "/"):gsub(":/", "/"):gsub("\\", "/")
+        :gsub(";", " "):gsub(",", " "):gsub(":", " ")
+    local vf_text = (mp.get_property_osd("vf") or "")
+        :gsub("%(empty%)", ""):gsub(" %[", "%["):gsub("%]\n", "%] ")
+        :gsub(" %(disabled%)", "（禁用）")
+    local af_text = (mp.get_property_osd("af") or "")
+        :gsub("%(empty%)", ""):gsub(" %[", "%["):gsub("%]\n", "%] ")
+        :gsub(" %(disabled%)", "（禁用）")
     local txt_parts = {
         style_generic, "设置目录： ", "{\\fs18\\1c&H0099FF}", conf_dir:gsub("\\", "/"), "\n",
         style_generic, "输出尺寸： ", "{\\1c&H0099FF}", "[", w_s, "] x [", h_s, "]\n",
@@ -562,12 +588,9 @@ function info_get()
         .get_property_native("audio-device", "..."), "\n",
         style_generic, "-   编码： ", "{\\1c&H9EA803}", mp.get_property_native("audio-codec", "..."), "\n",
         style_generic, "-   码率： ", "{\\1c&H9EA803}", bitrateA, " kbps（当前）\n",
-        style_generic, "着色器列： ", "{\\fs18\\1c&HFF8821}", mp.get_property_osd("glsl-shaders"):gsub(":\\", "/"):gsub(":/",
-        "/"):gsub("\\", "/"):gsub(";", " "):gsub(",", " "):gsub(":", " "), "\n",
-        style_generic, "视频滤镜： ", "{\\fs18\\1c&HFF8821}", mp.get_property_osd("vf"):gsub("%(empty%)", ""):gsub(" %[", "%[")
-        :gsub("%]\n", "%] "):gsub(" %(disabled%)", "（禁用）"), "\n",
-        style_generic, "音频滤镜： ", "{\\fs18\\1c&HFF8821}", mp.get_property_osd("af"):gsub("%(empty%)", ""):gsub(" %[", "%[")
-        :gsub("%]\n", "%] "):gsub(" %(disabled%)", "（禁用）")
+        style_generic, "着色器列： ", "{\\fs18\\1c&HFF8821}", glsl_shaders, "\n",
+        style_generic, "视频滤镜： ", "{\\fs18\\1c&HFF8821}", vf_text, "\n",
+        style_generic, "音频滤镜： ", "{\\fs18\\1c&HFF8821}", af_text
     }
     return table.concat(txt_parts)
 end

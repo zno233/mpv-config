@@ -182,7 +182,7 @@ function add_files(files)
 end
 
 function get_extension(path)
-    match = string.match(path, "%.([^%.]+)$" )
+    local match = string.match(path, "%.([^%.]+)$")
     if match == nil then
         return "nomatch"
     else
@@ -240,12 +240,15 @@ function jaro(s1, s2)
     local m = 0;
     local t = 0;
 
-    for i = 0, #s1, 1 do
-        local start = math.max(0, i - match_window)
-        local final = math.min(i + match_window + 1, #s2)
+    -- s1/s2 come from utf8_to_table(), which is 1-indexed.  The algorithm
+    -- must not touch index 0 (nil), otherwise it invents a match and skews
+    -- the similarity for every pair of filenames.
+    for i = 1, #s1 do
+        local start = math.max(1, i - match_window)
+        local final = math.min(i + match_window, #s2)
 
-        for k = start, final, 1 do
-            if not (matches2[k] or s1[i] ~= s2[k]) then
+        for k = start, final do
+            if not matches2[k] and s1[i] == s2[k] then
                 matches1[i] = true
                 matches2[k] = true
                 m = m + 1
@@ -258,8 +261,8 @@ function jaro(s1, s2)
         return 0.0
     end
 
-    local k = 0
-    for i = 0, #s1, 1 do
+    local k = 1
+    for i = 1, #s1 do
         if matches1[i] then
             while not matches2[k] do
                 k = k + 1
@@ -292,8 +295,8 @@ function jaro_winkler_distance(s1, s2)
 
     local d = jaro(s1, s2)
     local p = 0.1
-    local l = 0;
-    while (s1[l] == s2[l] and l < 4) do
+    local l = 0
+    while l < 4 and s1[l + 1] and s1[l + 1] == s2[l + 1] do
         l = l + 1
     end
 
@@ -310,8 +313,9 @@ function is_same_series(f1, f2)
             return true
         end
 
-        -- by similarity
-        local threshold = 0.8
+        -- by similarity.  Keep this strict: Jaro-Winkler gives a high score
+        -- to unrelated names that share a prefix (e.g. movie sequels).
+        local threshold = 0.9
         local similarity = jaro_winkler_distance(f1, f2)
         if similarity > threshold then
             return true
@@ -330,15 +334,23 @@ function is_ignored(file)
     return false
 end
 
-table.filter = function(t, iter)
-    for i = #t, 1, -1 do
-        if not iter(t[i]) then
-            table.remove(t, i)
+local function filter(t, iter)
+    -- Compact in place instead of table.remove() per element: the latter is
+    -- O(n^2) when many entries are filtered out.
+    local n = 0
+    for i = 1, #t do
+        local value = t[i]
+        if iter(value) then
+            n = n + 1
+            t[n] = value
         end
+    end
+    for i = #t, n + 1, -1 do
+        t[i] = nil
     end
 end
 
-table.append = function(t1, t2)
+local function append(t1, t2)
     local t1_size = #t1
     for i = 1, #t2 do
         t1[t1_size + i] = t2[i]
@@ -351,12 +363,14 @@ end
 -- this function was taken from https://github.com/mpvnet-player/mpv.net/issues/575#issuecomment-1817413401
 local winapi = {}
 local is_windows = mp.get_property_native("platform") == "windows"
+local ffi_available = false
 
 if is_windows then
     -- is_ffi_loaded is false usually means the mpv builds without luajit
     local is_ffi_loaded, ffi = pcall(require, "ffi")
 
     if is_ffi_loaded then
+        ffi_available = true
         winapi = {
             ffi = ffi,
             C = ffi.C,
@@ -420,8 +434,7 @@ function alphanumsort_lua(filenames)
 end
 
 function alphanumsort(filenames)
-    local is_ffi_loaded = pcall(require, "ffi")
-    if is_windows and is_ffi_loaded then
+    if is_windows and ffi_available then
         alphanumsort_windows(filenames)
     else
         alphanumsort_lua(filenames)
@@ -440,7 +453,9 @@ function scan_dir(path, current_file, dir_mode, separator, dir_depth, total_file
     local files = utils.readdir(path, "files") or {}
     local dirs = dir_mode ~= "ignore" and utils.readdir(path, "dirs") or {}
     local prefix = path == "." and "" or path
-    table.filter(files, function (v)
+    -- Read once instead of once per directory entry.
+    local name = o.same_series and mp.get_property("filename") or nil
+    filter(files, function (v)
         -- The current file could be a hidden file, ignoring it doesn't load other
         -- files from the current directory.
         local current = prefix .. v == current_file
@@ -452,14 +467,9 @@ function scan_dir(path, current_file, dir_mode, separator, dir_depth, total_file
         end
 
         local ext = get_extension(v)
-        if ext == nil then
-            return false
-        end
-        local name = mp.get_property("filename")
-        if o.same_series then
-            local name = mp.get_property("filename")
-            for ext, _ in pairs(extensions) do
-                if name:match(ext .. "$") ~= nil and v ~= name and
+        if o.same_series and name then
+            for candidate_ext, _ in pairs(extensions) do
+                if name:match(candidate_ext .. "$") ~= nil and v ~= name and
                     not is_same_series(name, v)
                 then
                     return false
@@ -468,7 +478,7 @@ function scan_dir(path, current_file, dir_mode, separator, dir_depth, total_file
         end
         return extensions[string.lower(ext)]
     end)
-    table.filter(dirs, function(d)
+    filter(dirs, function(d)
         return not ((o.ignore_hidden and string.match(d, "^%.")))
     end)
     alphanumsort(files)
@@ -478,7 +488,7 @@ function scan_dir(path, current_file, dir_mode, separator, dir_depth, total_file
         files[i] = prefix .. file
     end
 
-    table.append(total_files, files)
+    append(total_files, files)
     if dir_mode == "recursive" then
         for _, dir in ipairs(dirs) do
             scan_dir(prefix .. dir .. separator, current_file, dir_mode,
@@ -488,7 +498,7 @@ function scan_dir(path, current_file, dir_mode, separator, dir_depth, total_file
         for i, dir in ipairs(dirs) do
             dirs[i] = prefix .. dir
         end
-        table.append(total_files, dirs)
+        append(total_files, dirs)
     end
 end
 
@@ -505,7 +515,7 @@ function find_and_add_entries()
     end
 
     local pl_count = mp.get_property_number("playlist-count", 1)
-    this_ext = get_extension(filename)
+    local this_ext = get_extension(filename)
     -- check if this is a manually made playlist
     if (pl_count > 1 and autoloaded == nil) or
        (pl_count == 1 and EXTENSIONS[string.lower(this_ext)] == nil) then
@@ -540,7 +550,7 @@ function find_and_add_entries()
     local files = {}
     do
         local dir_mode = o.directory_mode or mp.get_property("directory-mode", "lazy")
-        local separator = mp.get_property_native("platform") == "windows" and "\\" or "/"
+        local separator = is_windows and "\\" or "/"
         scan_dir(autoloaded_dir, path, dir_mode, separator, 0, files, extensions)
     end
 

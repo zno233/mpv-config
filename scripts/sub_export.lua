@@ -31,22 +31,80 @@ local o = {
 options.read_options(o)
 ------------------------
 
-local is_windows = package.config:sub(1, 1) == "\\" -- detect path separator, windows uses backslashes
+-- TMPDIR is the convention on macOS/Linux, TEMP/TMP on Windows.
+local function temp_dir()
+    return os.getenv("TMPDIR")
+        or os.getenv("TEMP")
+        or os.getenv("TMP")
+        or "/tmp"
+end
 
-local TEMP_DIR = os.getenv("TEMP") or "/tmp"
+-- Check writability without truncating an existing subtitle file.
 local function is_writable(path)
-    local file = io.open(path, "w")
-    if file then
-        file:close()
-        os.remove(path)
-        return true
+    local existed = utils.file_info(path) ~= nil
+    local file = io.open(path, "a")
+    if not file then return false end
+    file:close()
+    if not existed then os.remove(path) end
+    return true
+end
+
+-- Keep track metadata from producing an invalid filename on any platform.
+local function sanitize_component(value)
+    value = tostring(value):gsub("[/\\:*?\"<>|%c]", "_")
+    value = value:gsub("^%s+", ""):gsub("[%s%.]+$", "")
+    if value == "" then
+        return nil
     end
-    return false
+    return value
+end
+
+local function process(args, subtitles_file)
+    local screenx, screeny, aspect = mp.get_osd_size()
+
+    mp.set_osd_ass(screenx, screeny, "{\\an9}● ")
+    local res = mp.command_native({
+        name = "subprocess",
+        capture_stdout = true,
+        capture_stderr = true,
+        playback_only = false,
+        args = args,
+    })
+    mp.set_osd_ass(screenx, screeny, "")
+    if res and res.status == 0 then
+        if o.language == 'chs' then
+            msg.info("当前字幕已导出")
+            mp.osd_message("当前字幕已导出")
+        else
+            msg.info("Finished exporting subtitles")
+            mp.osd_message("Finished exporting subtitles")
+        end
+        mp.commandv("sub-add", subtitles_file)
+        mp.set_property("sub-visibility", "yes")
+    else
+        local stderr = res and res.stderr
+        if stderr and stderr ~= "" then
+            msg.error(stderr)
+        end
+        if o.language == 'chs' then
+            msg.info("当前字幕导出失败")
+            mp.osd_message("当前字幕导出失败, 查看控制台获取更多信息.")
+        else
+            msg.info("Failed to export subtitles")
+            mp.osd_message("Failed to export subtitles, check console for more info.")
+        end
+    end
 end
 
 local function export_selected_subtitles()
+    local path = mp.get_property("path")
+    if not path then return end
+    local dir, filename = utils.split_path(path)
+    if not dir or not filename then return end
+    local fname = mp.get_property("filename/no-ext") or filename
+
     local i = 0
-    local tracks_count = mp.get_property_number("track-list/count")
+    local tracks_count = mp.get_property_number("track-list/count") or 0
     while i < tracks_count do
         local track_type = mp.get_property(string.format("track-list/%d/type", i))
         local track_index = mp.get_property_number(string.format("track-list/%d/ff-index", i))
@@ -54,11 +112,7 @@ local function export_selected_subtitles()
         local track_title = mp.get_property(string.format("track-list/%d/title", i))
         local track_lang = mp.get_property(string.format("track-list/%d/lang", i))
         local track_external = mp.get_property(string.format("track-list/%d/external", i))
-        local track_codec = mp.get_property(string.format("track-list/%d/codec", i))
-        local path = mp.get_property('path')
-        local dir, filename = utils.split_path(path)
-        local fname = mp.get_property("filename/no-ext")
-        local index = string.format("0:%d", track_index)
+        local track_codec = mp.get_property(string.format("track-list/%d/codec", i)) or ""
 
         if track_type == "sub" and track_selected == "yes" then
             if track_external == "yes" then
@@ -72,6 +126,11 @@ local function export_selected_subtitles()
                 return
             end
 
+            if track_index == nil then
+                msg.error("selected subtitle track has no ff-index")
+                return
+            end
+            local index = string.format("0:%d", track_index)
             local video_file = utils.join_path(dir, filename)
 
             local subtitles_ext = ".srt"
@@ -81,18 +140,20 @@ local function export_selected_subtitles()
                 subtitles_ext = ".sup"
             end
 
-            if track_lang ~= nil then
-                if track_title ~= nil then
-                    subtitles_ext = "." .. track_title .. "." .. track_lang .. subtitles_ext
+            local track_lang_safe = track_lang and sanitize_component(track_lang)
+            local track_title_safe = track_title and sanitize_component(track_title)
+            if track_lang_safe then
+                if track_title_safe then
+                    subtitles_ext = "." .. track_title_safe .. "." .. track_lang_safe .. subtitles_ext
                 else
-                    subtitles_ext = "." .. track_lang .. subtitles_ext
+                    subtitles_ext = "." .. track_lang_safe .. subtitles_ext
                 end
             end
 
-            subtitles_file = utils.join_path(dir, fname .. subtitles_ext)
+            local subtitles_file = utils.join_path(dir, fname .. subtitles_ext)
 
             if not is_writable(subtitles_file) then
-                subtitles_file = utils.join_path(TEMP_DIR, fname .. subtitles_ext)
+                subtitles_file = utils.join_path(temp_dir(), fname .. subtitles_ext)
             end
 
             if o.language == 'chs' then
@@ -103,45 +164,24 @@ local function export_selected_subtitles()
                 mp.osd_message("Exporting selected subtitles")
             end
 
-            cmd = string.format("%s -y -hide_banner -loglevel error -i '%s' -map '%s' -vn -an -c:s copy '%s'",
-                o.ffmpeg_path, video_file, index, subtitles_file)
-            windows_args = { 'powershell', '-NoProfile', '-Command', cmd }
-            unix_args = { '/bin/bash', '-c', cmd }
-            args = is_windows and windows_args or unix_args
+            -- Pass an argument vector instead of a shell command so paths with
+            -- spaces or quotes work, and no platform shell is required.
+            local args = {
+                o.ffmpeg_path,
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-i", video_file,
+                "-map", index,
+                "-vn", "-an", "-c:s", "copy",
+                subtitles_file,
+            }
 
-            mp.add_timeout(mp.get_property_number("osd-duration") * 0.001, process)
+            local delay = (mp.get_property_number("osd-duration", 1000) or 1000) * 0.001
+            mp.add_timeout(delay, function() process(args, subtitles_file) end)
 
             break
         end
 
         i = i + 1
-    end
-end
-
-function process()
-    local screenx, screeny, aspect = mp.get_osd_size()
-
-    mp.set_osd_ass(screenx, screeny, "{\\an9}● ")
-    local res = mp.command_native({ name = "subprocess", capture_stdout = true, playback_only = false, args = args })
-    mp.set_osd_ass(screenx, screeny, "")
-    if res.status == 0 then
-        if o.language == 'chs' then
-            msg.info("当前字幕已导出")
-            mp.osd_message("当前字幕已导出")
-        else
-            msg.info("Finished exporting subtitles")
-            mp.osd_message("Finished exporting subtitles")
-        end
-        mp.commandv("sub-add", subtitles_file)
-        mp.set_property("sub-visibility", "yes")
-    else
-        if o.language == 'chs' then
-            msg.info("当前字幕导出失败")
-            mp.osd_message("当前字幕导出失败, 查看控制台获取更多信息.")
-        else
-            msg.info("Failed to export subtitles")
-            mp.osd_message("Failed to export subtitles, check console for more info.")
-        end
     end
 end
 
