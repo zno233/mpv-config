@@ -328,6 +328,8 @@ local function mark_ready()
         idle_timer:kill()
         idle_timer = nil
     end
+    -- Startup / file loading has settled. Take the current values as the new
+    -- baseline; changes before this point are startup noise, not user input.
     for _, name in ipairs(properties) do
         baseline[name] = mp.get_property_native(name)
     end
@@ -349,8 +351,13 @@ end)
 mp.register_event('playback-restart', mark_ready)
 mp.register_event('end-file', mark_ready)
 -- `idle` is deprecated; `idle-active` is the supported replacement.
+-- observe_property invokes the callback immediately with the current value;
+-- only react to an actual transition into idle, otherwise startup would be
+-- marked "ready" before the settle window and startup noise would be saved.
+local idle_was_active = true
 mp.observe_property('idle-active', 'bool', function(_, idle)
-    if idle then mark_ready() end
+    if idle and not idle_was_active then mark_ready() end
+    idle_was_active = idle
 end)
 
 if recovered then
