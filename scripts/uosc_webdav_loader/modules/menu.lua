@@ -23,6 +23,14 @@ local o = config.o
 local MENU_TYPE = state.MENU_TYPE
 local COMMAND_PREFIX = state.COMMAND_PREFIX
 
+-- One-shot cursor target for the next menu build. Set right before a freshly
+-- loaded directory is published; build_menu_data consumes it and reports the
+-- resulting item index back to bus, which moves the cursor there. Rebuilds
+-- caused by playlist sync or live scan updates leave this empty so they don't
+-- steal the selection.
+local pending_focus_url = nil
+local pending_select_content = false
+
 local notify = require("modules.notify").notify
 
 local AUDIO_EXTENSIONS = {
@@ -341,6 +349,14 @@ local function navigate_to(folder_url, opts)
 
         state.set_progress(nil)
 
+        -- Select the folder we navigated up from (if any), otherwise the
+        -- first content row, so Enter does something useful right away. A
+        -- plain refresh keeps the cursor where the user left it.
+        if not is_refresh or opts.focus_url then
+            pending_focus_url = opts.focus_url
+            pending_select_content = true
+        end
+
         bus.send_menu(false)
         cache.remember_directory(folder_url)
 
@@ -356,6 +372,26 @@ local function navigate_to(folder_url, opts)
             )
         )
     end)
+end
+
+
+local function go_root()
+    local root = state.get_root_url() or url.normalize_folder_url(o.url)
+
+    if not root then
+        notify("Invalid WebDAV URL.", 5)
+        return
+    end
+
+    if state.get_view() == "browse"
+        and state.get_current_url()
+        and url.same_url(state.get_current_url(), root)
+    then
+        return
+    end
+
+    -- Ordinary navigation, so Backspace can undo an accidental jump.
+    navigate_to(root, { push_history = true })
 end
 
 
@@ -385,20 +421,22 @@ local function go_back()
         return
     end
 
+    local leaving = state.get_current_url()
+
     if #state.get_history() > 0 then
         local previous = state.pop_history()
 
-        navigate_to(previous, { push_history = false })
+        navigate_to(previous, { push_history = false, focus_url = leaving })
         return
     end
 
-    local parent = url.parent_folder_url(state.get_current_url())
+    local parent = url.parent_folder_url(leaving)
 
     if parent
-        and not url.same_url(parent, state.get_current_url())
+        and not url.same_url(parent, leaving)
         and url.is_within_root(parent, state.get_root_url())
     then
-        navigate_to(parent, { push_history = false })
+        navigate_to(parent, { push_history = false, focus_url = leaving })
         return
     end
 
@@ -530,9 +568,23 @@ local function build_menu_data()
     -- Assigned after build_header_items(); read by build_status_items() to
     -- detect "headers only" (i.e. no content rows yet) while loading.
     local header_count = 0
+    -- Canonical URL -> 1-based item index, for resolving the focus target.
+    local index_by_value = {}
+
+    -- Header/status rows are chrome, not listing content. They must not count
+    -- as `first_content`, otherwise the cursor would land on "Scan all files"
+    -- instead of the first folder/file.
+    local function append_item(item)
+        items[#items + 1] = item
+    end
 
     local function push_item(item)
-        items[#items + 1] = item
+        append_item(item)
+
+        if type(item.value) == "string" then
+            index_by_value[url.canonical_url(item.value)] = #items
+        end
+
         if not first_content then
             first_content = #items
         end
@@ -608,13 +660,13 @@ local function build_menu_data()
             and url.is_within_root(parent, state.get_root_url())
             and not url.same_url(parent, state.get_current_url())
         then
-            items[#items + 1] = {
+            push_item({
                 title = "..",
                 icon = "arrow_upward",
                 hint = "Backspace",
                 value = COMMAND_PREFIX .. "up",
                 keep_open = true,
-            }
+            })
         end
 
         build_content({
@@ -631,16 +683,6 @@ local function build_menu_data()
                 end,
             },
         })
-
-        if not first_content then
-            -- If the folder is empty, select ".." so Enter/Backspace is useful.
-            for index, item in ipairs(items) do
-                if item.value == COMMAND_PREFIX .. "up" then
-                    first_content = index
-                    break
-                end
-            end
-        end
     end
 
     local mode_is_all = state.get_view() == "all"
@@ -648,17 +690,40 @@ local function build_menu_data()
     -- Compute once; reused for the header button and the footnote.
     local selected_count = state.selection_count()
 
+    local root_url = state.get_root_url()
+    local at_root = root_url ~= nil
+        and state.get_current_url() ~= nil
+        and url.same_url(root_url, state.get_current_url())
+
+    -- Quick jump back to the configured top folder. Only shown when it would
+    -- actually go somewhere.
+    local function push_root_item()
+        if at_root or not root_url then
+            return
+        end
+
+        append_item({
+            title = "Top folder",
+            icon = "home",
+            hint = url.display_path(root_url),
+            value = COMMAND_PREFIX .. "root",
+            keep_open = true,
+        })
+    end
+
     -- Build utility/header items (mode-dependent) -------------------
     local function build_header_items()
         if mode_is_search then
-            push_item({
+            append_item({
                 title = "Back to folder",
                 icon = "arrow_back",
                 value = COMMAND_PREFIX .. "up",
                 keep_open = true,
             })
+
+            push_root_item()
         else
-            push_item({
+            append_item({
                 title = mode_is_all
                     and "Browse folders"
                     or "Scan all files (recursive)",
@@ -667,10 +732,12 @@ local function build_menu_data()
                 keep_open = true,
             })
 
+            push_root_item()
+
             -- Keep the search entry where the old button was. Typing
             -- anywhere starts the search; activating the entry focuses it
             -- for mouse users.
-            push_item({
+            append_item({
                 title = "Search all files…",
                 icon = "search",
                 value = COMMAND_PREFIX .. "search",
@@ -679,7 +746,7 @@ local function build_menu_data()
         end
 
         if selected_count > 0 then
-            push_item({
+            append_item({
                 title = string.format(
                     "Add %d selected file(s)",
                     selected_count
@@ -690,7 +757,7 @@ local function build_menu_data()
             })
         end
 
-        push_item({
+        append_item({
             title = state.is_loading()
                 and (state.get_view() == "browse" and "Refreshing…" or "Scanning…")
                 or "Refresh",
@@ -699,7 +766,7 @@ local function build_menu_data()
             keep_open = true,
         })
 
-        push_item({
+        append_item({
             title = "",
             separator = true,
             selectable = false,
@@ -710,7 +777,7 @@ local function build_menu_data()
     -- Build status / empty-state items ------------------------------
     local function build_status_items()
         if state.is_loading() and #items == header_count then
-            push_item({
+            append_item({
                 title = mode_is_search
                     and "Searching WebDAV…"
                     or "Scanning WebDAV…",
@@ -721,18 +788,16 @@ local function build_menu_data()
             })
         elseif not state.is_loading() and total_content == 0 then
             if state.get_error() then
-                push_item({
+                append_item({
                     title = "Scan failed",
                     icon = "error",
                     hint = url.truncated_utf8(state.get_error(), 72),
                     value = COMMAND_PREFIX .. "refresh",
                     active = true,
                 })
-
-                first_content = #items
             elseif mode_is_search then
                 if state.get_search_query() == "" then
-                    push_item({
+                    append_item({
                         title = "Type to search WebDAV…",
                         icon = "search",
                         muted = true,
@@ -740,7 +805,7 @@ local function build_menu_data()
                         value = "ignore",
                     })
                 else
-                    push_item({
+                    append_item({
                         title = string.format(
                             "No matches for \"%s\"",
                             url.truncated_utf8(state.get_search_query(), 48)
@@ -752,7 +817,7 @@ local function build_menu_data()
                     })
                 end
             else
-                push_item({
+                append_item({
                     title = mode_is_all
                         and "No media files found"
                         or "This folder is empty",
@@ -765,7 +830,7 @@ local function build_menu_data()
         end
 
         if #state.get_errors() > 0 then
-            push_item({
+            append_item({
                 title = string.format(
                     "%d folder(s) failed to scan (see console)",
                     #state.get_errors()
@@ -879,6 +944,20 @@ local function build_menu_data()
         menu_title = "WebDAV · " .. url.display_path(state.get_current_url() or "")
     end
 
+    -- Resolve the one-shot cursor target requested by navigate_to().
+    local selection_index = nil
+
+    if pending_focus_url then
+        selection_index = index_by_value[url.canonical_url(pending_focus_url)]
+    end
+
+    if not selection_index and pending_select_content then
+        selection_index = first_content
+    end
+
+    pending_focus_url = nil
+    pending_select_content = false
+
     return {
         type = MENU_TYPE,
         title = menu_title,
@@ -894,14 +973,16 @@ local function build_menu_data()
         keep_open = true,
         item_actions_place = "outside",
         callback = { mp.get_script_name(), "webdav-event" },
+        selected_index = selection_index,
         items = items,
-    }, first_content
+    }, first_content, selection_index
 end
 
 
 M.close_menu = close_menu
 M.navigate_to = navigate_to
 M.go_back = go_back
+M.go_root = go_root
 M.refresh_current = refresh_current
 M.switch_mode = switch_mode
 M.open_search_view = open_search_view

@@ -11,6 +11,7 @@
 --   * safer WebDAV XML / URL parsing (namespaces, entities, relative href)
 --   * playlist-aware "[added]" state (survives external playlist changes)
 --   * per-item action buttons: play, queue, select
+--   * quick jump to the configured top folder, with smart cursor placement
 --   * cross-platform curl detection
 --
 -- Install:
@@ -81,6 +82,8 @@ local function handle_command(command)
         actions.add_selected()
     elseif command == "up" then
         menu.go_back()
+    elseif command == "root" then
+        menu.go_root()
     elseif command == "close" then
         menu.close_menu()
     else
