@@ -782,22 +782,33 @@ local function new_request()
 end
 
 
+local function webdav_media_url(value)
+    local cleaned = url.strip_userinfo(value)
+
+    if cleaned:match("^https?://")
+        and url.is_within_root(cleaned, o.url)
+        and not config.is_subtitle_extension(url.get_extension(cleaned))
+    then
+        return cleaned
+    end
+
+    return nil
+end
+
+
 local function on_file_loaded()
     local token = new_request()
-    local path = mp.get_property("path")
-
-    if not path or path == "" then
-        return
-    end
 
     config.refresh_subtitle_extensions()
 
-    local media_url = url.strip_userinfo(path)
+    -- `.strm` entries are expanded by mpv as playlists, so `path` is the
+    -- resolved stream URL (often on another host) while `playlist-path` keeps
+    -- the original WebDAV `.strm` URL. Prefer `path` for normal files and fall
+    -- back to `playlist-path` for playlist expansion.
+    local media_url = webdav_media_url(mp.get_property("path"))
+        or webdav_media_url(mp.get_property("playlist-path"))
 
-    if not media_url:match("^https?://")
-        or not url.is_within_root(media_url, o.url)
-        or config.is_subtitle_extension(url.get_extension(media_url))
-    then
+    if not media_url then
         return
     end
 
