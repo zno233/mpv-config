@@ -680,6 +680,159 @@ local function close_cleanup(current_url)
 end
 
 
+----------------------------------------------------------------------
+-- Playback source memory
+----------------------------------------------------------------------
+
+-- `.strm` expansion replaces `path` with the resolved stream URL and keeps
+-- the original WebDAV URL in `playlist-path` only during that playback.
+-- Opening the resolved URL later (e.g. from a history menu) loses the WebDAV
+-- context. Persist a small target -> source map so subtitle matching can
+-- recover the directory. Sources are stored without credentials; auth is
+-- re-applied to the subtitle URL by http.with_auth.
+local SOURCE_MAP_VERSION = 1
+local SOURCE_MAP_MAX = 256
+local source_map = nil
+local source_order = {}
+local source_write_warned = false
+
+
+local function source_map_path()
+    local paths = get_cache_paths()
+
+    return paths and utils.join_path(paths.cache_dir, "sources.json") or nil
+end
+
+
+local function load_source_map()
+    if source_map then
+        return source_map
+    end
+
+    source_map = {}
+
+    local path = source_map_path()
+    local content = path and read_text_file(path)
+
+    if not content then
+        return source_map
+    end
+
+    local ok, data = pcall(utils.parse_json, content)
+
+    if not ok
+        or type(data) ~= "table"
+        or data.version ~= SOURCE_MAP_VERSION
+        or type(data.entries) ~= "table"
+    then
+        return source_map
+    end
+
+    for _, entry in ipairs(data.entries) do
+        if type(entry) == "table"
+            and type(entry.target) == "string"
+            and type(entry.source) == "string"
+        then
+            local target = url.canonical_url(entry.target)
+
+            if target ~= "" and source_map[target] == nil then
+                source_map[target] = entry.source
+                source_order[#source_order + 1] = target
+            end
+        end
+    end
+
+    return source_map
+end
+
+
+local function write_source_map()
+    local path = source_map_path()
+
+    if not path then
+        return
+    end
+
+    local entries = {}
+
+    for _, target in ipairs(source_order) do
+        local entry = source_map[target]
+
+        if entry then
+            entries[#entries + 1] = {
+                target = target,
+                source = entry,
+            }
+        end
+    end
+
+    local ok, data = pcall(utils.format_json, {
+        version = SOURCE_MAP_VERSION,
+        entries = entries,
+    })
+
+    if not ok or type(data) ~= "string" then
+        return
+    end
+
+    local wrote, result = pcall(write_text_file, path, data)
+
+    if (not wrote or result ~= true) and not source_write_warned then
+        source_write_warned = true
+        msg.warn("Could not write WebDAV source map: " .. path)
+    end
+end
+
+
+-- Remember the WebDAV file a resolved playback URL came from. Keys strip
+-- credentials and query strings (signed URLs change between sessions), so
+-- history entries keep matching even when the target URL is refreshed.
+local function remember_source(target_url, source_url)
+    local target = url.canonical_url(target_url)
+    local source = url.strip_userinfo(source_url or "")
+
+    if target == "" or not source:match("^https?://") then
+        return
+    end
+
+    local map = load_source_map()
+    local existing = map[target]
+
+    if existing == source then
+        return
+    end
+
+    if not existing then
+        source_order[#source_order + 1] = target
+    end
+
+    map[target] = source
+
+    while #source_order > SOURCE_MAP_MAX do
+        local oldest = table.remove(source_order, 1)
+
+        if oldest then
+            map[oldest] = nil
+        end
+    end
+
+    write_source_map()
+end
+
+
+local function get_source(target_url)
+    local target = url.canonical_url(target_url)
+
+    if target == "" then
+        return nil
+    end
+
+    local map = load_source_map()
+
+    return map[target]
+end
+
+
 -- Public surface: only the entry points other modules call. Everything else
 -- (path helpers, disk IO, pruning) stays module-private.
 M.cache_get = cache_get
@@ -687,5 +840,7 @@ M.cache_set = cache_set
 M.remember_directory = remember_directory
 M.load_last_directory = load_last_directory
 M.close_cleanup = close_cleanup
+M.remember_source = remember_source
+M.get_source = get_source
 
 return M

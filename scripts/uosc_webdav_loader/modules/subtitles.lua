@@ -16,6 +16,7 @@ local msg = require "mp.msg"
 local url = require "modules.url"
 local http = require "modules.http"
 local scan = require "modules.scan"
+local cache = require "modules.cache"
 local config = require "modules.config"
 
 local M = {}
@@ -805,8 +806,26 @@ local function on_file_loaded()
     -- resolved stream URL (often on another host) while `playlist-path` keeps
     -- the original WebDAV `.strm` URL. Prefer `path` for normal files and fall
     -- back to `playlist-path` for playlist expansion.
-    local media_url = webdav_media_url(mp.get_property("path"))
-        or webdav_media_url(mp.get_property("playlist-path"))
+    local path_value = mp.get_property("path")
+    local playlist_value = mp.get_property("playlist-path")
+    local path_url = webdav_media_url(path_value)
+    local playlist_url = webdav_media_url(playlist_value)
+    local media_url = path_url or playlist_url
+
+    if not path_url
+        and path_value
+        and playlist_url
+        and url.get_extension(playlist_url) == "strm"
+    then
+        -- Remember where the resolved target came from. History menus and
+        -- other scripts reopen the resolved URL directly, with no
+        -- `playlist-path` to recover the WebDAV folder from.
+        cache.remember_source(path_value, playlist_url)
+    end
+
+    if not media_url and path_value then
+        media_url = webdav_media_url(cache.get_source(path_value))
+    end
 
     if not media_url then
         return
