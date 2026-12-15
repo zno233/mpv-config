@@ -81,6 +81,72 @@ if o.append_mode ~= "append" and o.append_mode ~= "append-play" then
 end
 
 
+-- Subtitle extensions to recognize in folder listings. Follow mpv's own
+-- `sub-auto-exts` option so customized subtitle formats work automatically.
+local DEFAULT_SUBTITLE_EXTENSIONS = {
+    "ass", "idx", "lrc", "mks", "pgs", "rt", "sbv", "scc", "smi", "srt",
+    "srv3", "ssa", "sub", "sup", "utf", "utf-8", "utf8", "vtt", "ytt",
+}
+
+local function read_subtitle_extensions()
+    local extensions = {}
+    local ok, value = pcall(
+        mp.get_property_native,
+        "options/sub-auto-exts"
+    )
+
+    if not ok or value == nil then
+        ok, value = pcall(mp.get_property, "sub-auto-exts")
+    end
+
+    if ok and type(value) == "table" then
+        for _, extension in ipairs(value) do
+            extensions[#extensions + 1] = tostring(extension)
+        end
+    elseif ok and type(value) == "string" then
+        for extension in value:gmatch("[^,]+") do
+            extensions[#extensions + 1] = extension
+        end
+    end
+
+    if #extensions == 0 then
+        for _, extension in ipairs(DEFAULT_SUBTITLE_EXTENSIONS) do
+            extensions[#extensions + 1] = extension
+        end
+    end
+
+    return extensions
+end
+
+
+local subtitle_extension_set = {}
+
+
+local function refresh_subtitle_extensions()
+    local refreshed = {}
+
+    for _, extension in ipairs(read_subtitle_extensions()) do
+        extension = url.trim(extension):lower()
+
+        if extension ~= "" then
+            refreshed[extension] = true
+        end
+    end
+
+    subtitle_extension_set = refreshed
+end
+
+
+refresh_subtitle_extensions()
+
+
+local function is_subtitle_extension(extension)
+    return subtitle_extension_set[
+        tostring(extension or ""):lower()
+    ] == true
+end
+
+
 local function configuration_error()
     local url_value = url.trim(o.url)
 
@@ -106,5 +172,7 @@ end
 
 M.o = o
 M.configuration_error = configuration_error
+M.is_subtitle_extension = is_subtitle_extension
+M.refresh_subtitle_extensions = refresh_subtitle_extensions
 
 return M

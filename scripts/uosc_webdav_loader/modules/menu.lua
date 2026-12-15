@@ -292,7 +292,7 @@ local function navigate_to(folder_url, opts)
             return state.is_stale(generation)
         end,
         on_handle = state.track_handle,
-    }, function(ok, files, folders, err)
+    }, function(ok, files, folders, _subtitles, err)
         if state.is_stale(generation) then
             return
         end

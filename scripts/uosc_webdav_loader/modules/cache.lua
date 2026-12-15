@@ -25,7 +25,7 @@ local folder_cache = {}
 -- hundreds of MB on large libraries.
 local folder_cache_order = {}
 local MEMORY_CACHE_MAX = 1024
-local DISK_CACHE_VERSION = 1
+local DISK_CACHE_VERSION = 2
 
 
 -- Insert `key` into the memory cache, evicting the oldest entries above
@@ -374,6 +374,7 @@ local function read_disk_cache(key)
 
     local files = sanitize_cached_nodes(entry.files, false)
     local folders = sanitize_cached_nodes(entry.folders, true)
+    local subtitles = sanitize_cached_nodes(entry.subtitles, false)
 
     if not files or not folders then
         return nil
@@ -383,6 +384,7 @@ local function read_disk_cache(key)
         time = time,
         files = files,
         folders = folders,
+        subtitles = subtitles or {},
     }
 end
 
@@ -400,7 +402,7 @@ local function warn_cache_write(path)
 end
 
 
-local function write_disk_cache(key, files, folders, time)
+local function write_disk_cache(key, files, folders, subtitles, time)
     local paths = get_cache_paths()
 
     if not paths then
@@ -413,6 +415,7 @@ local function write_disk_cache(key, files, folders, time)
         time = time,
         files = files,
         folders = folders,
+        subtitles = subtitles or {},
     })
 
     if not ok or type(data) ~= "string" then
@@ -499,6 +502,7 @@ local function cache_get(url_value)
             time = entry.time,
             files = copy_list(entry.files),
             folders = copy_list(entry.folders),
+            subtitles = copy_list(entry.subtitles or {}),
         }
     end
 
@@ -517,6 +521,7 @@ local function cache_get(url_value)
             time = entry.time,
             files = copy_list(entry.files),
             folders = copy_list(entry.folders),
+            subtitles = copy_list(entry.subtitles or {}),
         }
     end
 
@@ -524,13 +529,14 @@ local function cache_get(url_value)
 end
 
 
-local function cache_set(url_value, files, folders, persist)
+local function cache_set(url_value, files, folders, subtitles, persist)
     if o.cache_ttl <= 0 then
         return
     end
 
     local key = url.canonical_url(url_value)
     local time = os.time()
+    subtitles = subtitles or {}
 
     -- Store copies: the caller keeps its own arrays (it hands them straight
     -- to the menu/state), and later readers get further copies from
@@ -539,10 +545,11 @@ local function cache_set(url_value, files, folders, persist)
         time = time,
         files = copy_list(files),
         folders = copy_list(folders),
+        subtitles = copy_list(subtitles),
     })
 
     if persist ~= false then
-        write_disk_cache(key, files, folders, time)
+        write_disk_cache(key, files, folders, subtitles, time)
     end
 end
 

@@ -48,6 +48,7 @@ local url = require "modules.url"
 local http = require "modules.http"
 local cache = require "modules.cache"
 local config = require "modules.config"
+local subtitles = require "modules.subtitles"
 
 local o = config.o
 
@@ -65,6 +66,10 @@ actions.set_close_menu_callback(menu.close_menu)
 bus.set_menu_builder(function()
     return menu.build_menu_data()
 end)
+
+-- Automatically attach same-directory WebDAV subtitles on every file load
+-- (including files played from the directory playlist).
+subtitles.init()
 
 
 ----------------------------------------------------------------------

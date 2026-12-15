@@ -66,7 +66,12 @@ end
 local function make_nodes(folder_url, entries)
     local files = {}
     local folders = {}
+    local subtitles = {}
     local base_key = url.canonical_url(folder_url)
+
+    -- Pick up runtime changes to mpv's `sub-auto-exts` without reading the
+    -- option separately for every file in the folder listing.
+    config.refresh_subtitle_extensions()
 
     for _, entry in ipairs(entries) do
         local full = url.url_join(folder_url, entry.href)
@@ -92,13 +97,26 @@ local function make_nodes(folder_url, entries)
                     )
                 else
                     local extension = url.get_extension(full)
+                    local name = url.filename_from_url(full)
 
-                    if ext_set_empty or ext_set[extension] then
+                    if config.is_subtitle_extension(extension) then
+                        -- Keep subtitles out of the media menu, but cache them
+                        -- alongside the folder so playback can find sibling
+                        -- subtitle files without another PROPFIND.
+                        subtitles[#subtitles + 1] = build_node(
+                            full,
+                            name,
+                            false,
+                            entry.size,
+                            entry.modified,
+                            key
+                        )
+                    elseif ext_set_empty or ext_set[extension] then
                         -- `full` is not rewritten for files, so the `key`
                         -- computed above can be reused instead of re-canonicalizing.
                         files[#files + 1] = build_node(
                             full,
-                            url.filename_from_url(full),
+                            name,
                             false,
                             entry.size,
                             entry.modified,
@@ -112,8 +130,9 @@ local function make_nodes(folder_url, entries)
 
     table.sort(files, node_less)
     table.sort(folders, node_less)
+    table.sort(subtitles, node_less)
 
-    return files, folders
+    return files, folders, subtitles
 end
 
 
@@ -132,7 +151,13 @@ local function list_folder(folder_url, opts, callback)
                 return
             end
 
-            callback(true, cached.files, cached.folders, nil)
+            callback(
+                true,
+                cached.files,
+                cached.folders,
+                cached.subtitles or {},
+                nil
+            )
         end)
 
         return nil
@@ -150,35 +175,36 @@ local function list_folder(folder_url, opts, callback)
         end
 
         if not ok then
-            callback(false, nil, nil, err or "request failed")
+            callback(false, nil, nil, nil, err or "request failed")
             return
         end
 
         if not body or url.trim(body) == "" then
-            callback(false, nil, nil, "Empty PROPFIND response")
+            callback(false, nil, nil, nil, "Empty PROPFIND response")
             return
         end
 
         local entries, parse_error = xml.parse_multistatus(body)
 
         if not entries then
-            callback(false, nil, nil, parse_error)
+            callback(false, nil, nil, nil, parse_error)
             return
         end
 
-        local files, folders = make_nodes(folder_url, entries)
+        local files, folders, subtitles = make_nodes(folder_url, entries)
 
         cache.cache_set(
             folder_url,
             files,
             folders,
+            subtitles,
             opts.persist_cache ~= false
         )
-        callback(true, files, folders, nil)
+        callback(true, files, folders, subtitles, nil)
     end)
 
     if not handle then
-        callback(false, nil, nil, start_error or "Failed to start curl")
+        callback(false, nil, nil, nil, start_error or "Failed to start curl")
         return nil
     end
 
@@ -533,7 +559,7 @@ local function task_done()
                 persist_cache = false,
                 is_cancelled = is_cancelled,
                 on_handle = state.track_handle,
-            }, function(ok, files, folders, err)
+            }, function(ok, files, folders, _subtitles, err)
                 if is_cancelled() then
                     done()
                     return
