@@ -660,7 +660,10 @@ local function build_menu_data()
             and url.is_within_root(parent, state.get_root_url())
             and not url.same_url(parent, state.get_current_url())
         then
-            push_item({
+            -- The ".." row is navigation chrome, not the first content row.
+            -- Keep it out of first_content so opening a folder lands the
+            -- cursor on the first real folder/file.
+            append_item({
                 title = "..",
                 icon = "arrow_upward",
                 hint = "Backspace",

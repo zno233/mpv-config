@@ -79,7 +79,14 @@ local function make_nodes(folder_url, entries)
         if full and full ~= "" then
             local key = url.canonical_url(full)
 
-            if key ~= base_key and key ~= "" then
+            -- Directory listings are server-controlled. Ignore any entry that
+            -- resolves outside the configured WebDAV root: this prevents a
+            -- malicious/odd server from making the recursive scan crawl
+            -- arbitrary external URLs and keeps cached nodes trustworthy.
+            if key ~= base_key
+                and key ~= ""
+                and url.is_within_root(full, o.url)
+            then
                 if entry.is_dir then
                     full = url.normalize_folder_url(full) or full
                     local name = url.filename_from_url(full)
@@ -226,13 +233,21 @@ local function new_scheduler(limit)
         active = 0,
         queue = {},
         head = 1,
+        tail = 0,
+        running = false,
     }
 end
 
 
 local function scheduler_run(scheduler)
+    if scheduler.running then
+        return
+    end
+
+    scheduler.running = true
+
     while scheduler.active < scheduler.limit
-        and scheduler.head <= #scheduler.queue
+        and scheduler.head <= scheduler.tail
     do
         local task = scheduler.queue[scheduler.head]
         scheduler.queue[scheduler.head] = nil
@@ -248,7 +263,13 @@ local function scheduler_run(scheduler)
 
             released = true
             scheduler.active = scheduler.active - 1
-            scheduler_run(scheduler)
+
+            -- Avoid recursive scheduler_run calls when a task completes
+            -- synchronously (e.g. a request fails before returning). The
+            -- outer loop will pick up the next queued task.
+            if not scheduler.running then
+                scheduler_run(scheduler)
+            end
         end
 
         local ok, err = pcall(task, release)
@@ -259,15 +280,19 @@ local function scheduler_run(scheduler)
         end
     end
 
-    if scheduler.head > #scheduler.queue then
+    if scheduler.head > scheduler.tail then
         scheduler.queue = {}
         scheduler.head = 1
+        scheduler.tail = 0
     end
+
+    scheduler.running = false
 end
 
 
 local function scheduler_push(scheduler, task)
-    scheduler.queue[#scheduler.queue + 1] = task
+    scheduler.tail = scheduler.tail + 1
+    scheduler.queue[scheduler.tail] = task
     scheduler_run(scheduler)
 end
 
@@ -295,9 +320,6 @@ local function start_recursive_scan(force, opts)
     local is_search = search_query ~= ""
     local reset = opts.reset ~= false
 
-    state.cancel_work()
-
-    local generation = state.request_generation()
     local root = url.normalize_folder_url(opts.start_url or o.url)
     local configured_root = url.normalize_folder_url(o.url)
 
@@ -305,6 +327,17 @@ local function start_recursive_scan(force, opts)
         notify("Invalid WebDAV URL.", 5)
         return
     end
+
+    -- Defense in depth: a stale caller or a server-provided start URL must
+    -- never make the recursive scan leave the configured WebDAV root.
+    if not url.is_within_root(root, configured_root) then
+        notify("WebDAV: scan root is outside the configured root.", 5)
+        return
+    end
+
+    state.cancel_work()
+
+    local generation = state.request_generation()
 
     local context = {
         generation = generation,
@@ -353,6 +386,11 @@ local function start_recursive_scan(force, opts)
         return context.cancelled or state.is_stale(generation)
     end
 
+    local function sort_results()
+        table.sort(context.files, node_less)
+        table.sort(context.folders, node_less)
+    end
+
     local function finish()
         if context.finished then
             return
@@ -372,8 +410,7 @@ local function start_recursive_scan(force, opts)
             files = #context.files,
         })
 
-        sort_results(context)
-
+        sort_results()
         state.set_files(context.files)
 
         if is_search then
@@ -427,25 +464,19 @@ local function start_recursive_scan(force, opts)
         )
     end
 
-    local function sort_results(context)
-    table.sort(context.files, node_less)
-    table.sort(context.folders, node_less)
-end
-
-
--- 将节点追加到结果列表，若 key 已存在则跳过。统一设置 results_dirty
--- 以便进度 tick 知道需要重排并重新推送菜单。
-local function add_unique(context, set_table, target_list, key, node)
-    if not set_table[key] then
-        set_table[key] = true
-        context.results_dirty = true
-        target_list[#target_list + 1] = node
+    -- Add a node to a result list without inserting duplicates. Keeping the
+    -- key check here (rather than in every caller) makes the crawl idempotent
+    -- even when a server returns overlapping aliases for the same path.
+    local function add_unique(set_table, target_list, key, node)
+        if key and not set_table[key] then
+            set_table[key] = true
+            context.results_dirty = true
+            target_list[#target_list + 1] = node
+        end
     end
-end
 
-
-local function task_done()
-        if context.cancelled then
+    local function task_done()
+        if context.cancelled or state.is_stale(generation) then
             return
         end
 
@@ -501,8 +532,7 @@ local function task_done()
             -- Only pay the sort when new matches actually arrived since the
             -- last tick; scanning folders without matches must stay cheap.
             context.results_dirty = false
-
-            sort_results(context)
+            sort_results()
 
             state.set_files(context.files)
             state.set_folders(context.folders)
@@ -526,9 +556,13 @@ local function task_done()
             return
         end
 
+        if not url.is_within_root(folder_url, configured_root) then
+            return
+        end
+
         local key = url.canonical_url(folder_url)
 
-        if context.visited[key] then
+        if key == "" or context.visited[key] then
             return
         end
 
@@ -574,7 +608,7 @@ local function task_done()
                         if not is_search
                             or node.name:lower():find(search_query, 1, true)
                         then
-                            add_unique(context, context.file_set, context.files,
+                            add_unique(context.file_set, context.files,
                                 node.key, {
                                     url = node.url,
                                     key = node.key,
@@ -608,7 +642,7 @@ local function task_done()
                                     true
                                 )
                             then
-                                add_unique(context, context.folder_set,
+                                add_unique(context.folder_set,
                                     context.folders, folder.key, {
                                         url = folder.url,
                                         key = folder.key,
@@ -640,7 +674,6 @@ local function task_done()
     bus.activate_loading_view(reset)
     crawl_folder(root, 0, "")
 end
-
 
 M.list_folder = list_folder
 M.start_recursive_scan = start_recursive_scan

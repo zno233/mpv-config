@@ -25,7 +25,7 @@ local folder_cache = {}
 -- hundreds of MB on large libraries.
 local folder_cache_order = {}
 local MEMORY_CACHE_MAX = 1024
-local DISK_CACHE_VERSION = 2
+local DISK_CACHE_VERSION = 3
 
 
 -- Insert `key` into the memory cache, evicting the oldest entries above
@@ -254,11 +254,16 @@ local function sanitize_cached_nodes(nodes, is_dir)
     end
 
     local result = {}
+    local configured_root = url.trim(o.url)
 
     for _, node in ipairs(nodes) do
         if type(node) == "table"
             and type(node.url) == "string"
             and node.url ~= ""
+            and (
+                configured_root == ""
+                or url.is_within_root(node.url, configured_root)
+            )
         then
             local name = type(node.name) == "string"
                 and node.name

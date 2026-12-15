@@ -195,8 +195,8 @@ local function handle_event(json)
         -- still has a URL to write after reset_browser_state clears it.
         local current_url = state.get_current_url()
 
-        state.reset_browser_state()
         state.cancel_work()
+        state.reset_browser_state()
         cache.close_cleanup(current_url)
     end
 end
@@ -239,6 +239,7 @@ local function open_browser()
         return
     end
 
+    state.cancel_work()
     state.reset_browser_state()
 
     state.set_open(true)

@@ -298,6 +298,9 @@ local function reset_browser_state()
     state.open = false
     state.menu_opened = false
     state.loading = false
+    state.view = "browse"
+    state.root_url = nil
+    state.current_url = nil
     state.files = {}
     state.folders = {}
     state.folder_set = {}
@@ -308,6 +311,13 @@ local function reset_browser_state()
     state.history = {}
     state.search_query = ""
     state.search_origin = nil
+    state.crawl = nil
+
+    -- These are transient coordination flags for a playlist batch. If the
+    -- browser closes before the self script-message barrier arrives, leaving
+    -- them set would permanently suppress the playlist observer.
+    state.suppress_playlist_sync = false
+    state.pending_playlist_reorder = nil
 end
 
 -- ----------------------------------------------------------------------
@@ -346,7 +356,8 @@ local function cancel_work()
         local scheduler = state.crawl.scheduler
 
         if scheduler then
-            local queued = #scheduler.queue - scheduler.head + 1
+            local tail = scheduler.tail or #scheduler.queue
+            local queued = tail - scheduler.head + 1
 
             if queued > 0 then
                 state.crawl.pending = math.max(
@@ -357,6 +368,7 @@ local function cancel_work()
 
             scheduler.queue = {}
             scheduler.head = 1
+            scheduler.tail = 0
         end
 
         state.crawl = nil

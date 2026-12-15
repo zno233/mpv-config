@@ -18,7 +18,12 @@ end
 
 
 local function clamp(value, minimum, maximum, fallback)
-    value = tonumber(value) or fallback
+    value = tonumber(value)
+
+    if value == nil or value ~= value then
+        return fallback
+    end
+
     if value < minimum then return minimum end
     if value > maximum then return maximum end
     return value
@@ -42,7 +47,7 @@ local function utf8_char(code)
     elseif code <= 0x10FFFF then
         return string.char(
             0xF0 + math.floor(code / 0x40000),
-            0x80 + (math.floor(code / 0x40) % 0x40),
+            0x80 + (math.floor(code / 0x1000) % 0x40),
             0x80 + (math.floor(code / 0x40) % 0x40),
             0x80 + (code % 0x40)
         )
@@ -56,6 +61,58 @@ local function percent_decode(value)
     return ((value or ""):gsub("%%(%x%x)", function(hex)
         return string.char(tonumber(hex, 16))
     end))
+end
+
+
+-- Resolve "." and ".." segments in a URL path. Servers occasionally return
+-- hrefs containing dot segments (or percent-encoded dots); normalizing them
+-- here keeps cache keys canonical and prevents a root-prefix check from being
+-- bypassed with paths like "/dav/../private".
+local function normalize_path_segments(path)
+    path = path or ""
+
+    if path == "" then
+        return ""
+    end
+
+    local absolute = path:sub(1, 1) == "/"
+    local segments = {}
+
+    local function append_segment(segment)
+        local decoded = percent_decode(segment)
+
+        -- Some servers treat encoded slashes/backslashes as path separators.
+        -- Resolve those too, otherwise "/dav/%2e%2e%2fprivate" could pass a
+        -- root-prefix check even though the server resolves it to /private.
+        if decoded:find("[/\\]") then
+            for part in decoded:gmatch("[^/\\]+") do
+                append_segment(part)
+            end
+            return
+        end
+
+        if decoded == "." then
+            -- Skip the current-directory marker.
+        elseif decoded == ".." then
+            if #segments > 0 then
+                table.remove(segments)
+            end
+        else
+            segments[#segments + 1] = segment
+        end
+    end
+
+    for segment in path:gmatch("[^/]+") do
+        append_segment(segment)
+    end
+
+    local normalized = table.concat(segments, "/")
+
+    if absolute then
+        normalized = "/" .. normalized
+    end
+
+    return normalized
 end
 
 
@@ -126,16 +183,21 @@ local function canonical_url(url)
     local value = trim(original)
     value = strip_query(value)
     value = strip_userinfo(value)
-    value = value:gsub("/+$", "")
 
     local scheme = value:match("^(%a[%w+.-]*://)")
 
     if scheme then
         -- Scheme + authority (host[:port]) are case-insensitive; path is not.
+        -- Resolve dot segments before lowercasing the authority so that
+        -- canonical keys and is_within_root cannot be fooled by "/../".
         local rest = value:sub(#scheme + 1)
         local authority, path = rest:match("^([^/]*)(.*)$")
-        value = scheme:lower() .. authority:lower() .. path
+        value = scheme:lower()
+            .. authority:lower()
+            .. normalize_path_segments(path)
     end
+
+    value = value:gsub("/+$", "")
 
     -- Normalize percent-escape hex case for stable cache/comparison keys.
     value = value:gsub("%%(%x%x)", function(hex)
@@ -182,6 +244,13 @@ local function normalize_folder_url(url)
     end
 
     url = lower_scheme .. url:sub(#scheme + 1)
+
+    local rest = url:sub(#lower_scheme + 1)
+    local authority, path = rest:match("^([^/]*)(.*)$")
+
+    url = lower_scheme
+        .. authority
+        .. normalize_path_segments(path)
     url = url:gsub("/+$", "")
 
     return url .. "/"
@@ -212,14 +281,51 @@ end
 -- their canonical form to avoid recomputing it on every is_within_root call.
 local root_canonical_cache = {}
 local function is_within_root(url, root)
-    local target = canonical_url(url) .. "/"
+    if url == nil or root == nil then
+        return false
+    end
+
+    local target_value = canonical_url(url)
+    local root_value = canonical_url(root)
+
+    if target_value == "" or root_value == "" then
+        return false
+    end
+
+    local target = target_value .. "/"
     local base = root_canonical_cache[root]
+
     if not base then
-        base = canonical_url(root) .. "/"
+        base = root_value .. "/"
         root_canonical_cache[root] = base
     end
 
     return target:sub(1, #base) == base
+end
+
+
+-- Normalize the path component of an absolute URL while preserving its query
+-- and fragment. Used by url_join so relative hrefs such as "../x?y" cannot
+-- introduce dot segments into cache keys or root checks.
+local function normalize_url_path(value)
+    local scheme, rest = value:match("^(%a[%w+.-]*://)(.*)$")
+
+    if not scheme then
+        return value
+    end
+
+    local authority, path_and_suffix = rest:match("^([^/?#]*)(.*)$")
+    local path, suffix = path_and_suffix:match("^(.-)([?#].*)$")
+
+    if not path then
+        path = path_and_suffix
+        suffix = ""
+    end
+
+    return scheme:lower()
+        .. authority
+        .. normalize_path_segments(path)
+        .. (suffix or "")
 end
 
 
@@ -232,13 +338,17 @@ local function url_join(base, href)
 
     if href:match("^[%a][%w+.-]*://") then
         -- Scheme is case-insensitive; normalize it for stable downstream keys.
-        return (href:gsub("^(%a[%w+.-]*://)", function(scheme)
-            return scheme:lower()
-        end))
+        return normalize_url_path(href)
     end
 
     local scheme, authority, base_path =
         base:match("^(%a[%w+.-]*://)([^/]+)(/.*)$")
+
+    if not scheme then
+        -- A URL without a path ("https://host") still has an implicit root.
+        scheme, authority = base:match("^(%a[%w+.-]*://)([^/]+)$")
+        base_path = "/"
+    end
 
     if not scheme then
         return href
@@ -247,16 +357,16 @@ local function url_join(base, href)
     scheme = scheme:lower()
 
     if href:sub(1, 2) == "//" then
-        return scheme:sub(1, -3) .. href
+        return normalize_url_path(scheme:sub(1, -3) .. href)
     end
 
     if href:sub(1, 1) == "/" then
-        return scheme .. authority .. href
+        return normalize_url_path(scheme .. authority .. href)
     end
 
     local directory = base_path:match("^(.*/)") or "/"
 
-    return scheme .. authority .. directory .. href
+    return normalize_url_path(scheme .. authority .. directory .. href)
 end
 
 
