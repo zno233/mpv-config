@@ -13,7 +13,7 @@ local M = {}
 ----------------------------------------------------------------------
 
 local function trim(value)
-    return ((value or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+    return ((value or ""):match("^%s*(.-)%s*$"))
 end
 
 
@@ -58,7 +58,13 @@ end
 
 
 local function percent_decode(value)
-    return ((value or ""):gsub("%%(%x%x)", function(hex)
+    value = value or ""
+
+    if not value:find("%", 1, true) then
+        return value
+    end
+
+    return (value:gsub("%%(%x%x)", function(hex)
         return string.char(tonumber(hex, 16))
     end))
 end
@@ -73,6 +79,18 @@ local function normalize_path_segments(path)
 
     if path == "" then
         return ""
+    end
+
+    -- Fast path for the overwhelmingly common already-normal path. Any
+    -- percent escape, empty segment, trailing slash, backslash, or dot
+    -- segment needs the full segment-by-segment pass below.
+    if not path:find("%", 1, true)
+        and not path:find("\\", 1, true)
+        and not path:find("//", 1, true)
+        and path:sub(-1) ~= "/"
+        and not path:match("(^|/)%.%.?(/|$)")
+    then
+        return path
     end
 
     local absolute = path:sub(1, 1) == "/"
@@ -124,7 +142,13 @@ end
 
 
 local function strip_query(value)
-    return ((value or ""):gsub("[?#].*$", ""))
+    value = value or ""
+
+    if not value:find("[?#]") then
+        return value
+    end
+
+    return (value:gsub("[?#].*$", ""))
 end
 
 
@@ -156,7 +180,13 @@ end
 
 
 local function strip_userinfo(url)
-    return ((url or ""):gsub("^(%a[%w+.-]*://)[^/]*@", "%1"))
+    url = url or ""
+
+    if not url:find("@", 1, true) then
+        return url
+    end
+
+    return (url:gsub("^(%a[%w+.-]*://)[^/]*@", "%1"))
 end
 
 
@@ -292,7 +322,6 @@ local function is_within_root(url, root)
         return false
     end
 
-    local target = target_value .. "/"
     local base = root_canonical_cache[root]
 
     if not base then
@@ -300,7 +329,9 @@ local function is_within_root(url, root)
         root_canonical_cache[root] = base
     end
 
-    return target:sub(1, #base) == base
+    -- Avoid allocating `target_value .. "/"` on every node/URL check.
+    return target_value == root_value
+        or target_value:sub(1, #base) == base
 end
 
 
@@ -420,11 +451,15 @@ local function natural_sort_key(value)
 end
 
 
-local function get_extension(url)
-    local name = filename_from_url(url)
-    local extension = name:match("%.([%w_%-]+)$")
+local function extension_from_name(name)
+    local extension = tostring(name or ""):match("%.([%w_%-]+)$")
 
     return extension and extension:lower() or ""
+end
+
+
+local function get_extension(url)
+    return extension_from_name(filename_from_url(url))
 end
 
 
@@ -541,6 +576,7 @@ M.is_within_root = is_within_root
 M.url_join = url_join
 M.filename_from_url = filename_from_url
 M.natural_sort_key = natural_sort_key
+M.extension_from_name = extension_from_name
 M.get_extension = get_extension
 M.truncated_utf8 = truncated_utf8
 M.display_path = display_path

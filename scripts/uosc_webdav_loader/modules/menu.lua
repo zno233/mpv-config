@@ -568,8 +568,12 @@ local function build_menu_data()
     -- Assigned after build_header_items(); read by build_status_items() to
     -- detect "headers only" (i.e. no content rows yet) while loading.
     local header_count = 0
-    -- Canonical URL -> 1-based item index, for resolving the focus target.
-    local index_by_value = {}
+    -- Resolve the optional one-shot focus target while content is built,
+    -- instead of indexing every item on every 1 Hz scan-progress rebuild.
+    local focus_key = pending_focus_url
+        and url.canonical_url(pending_focus_url)
+        or nil
+    local focus_index = nil
 
     -- Header/status rows are chrome, not listing content. They must not count
     -- as `first_content`, otherwise the cursor would land on "Scan all files"
@@ -581,8 +585,11 @@ local function build_menu_data()
     local function push_item(item)
         append_item(item)
 
-        if type(item.value) == "string" then
-            index_by_value[url.canonical_url(item.value)] = #items
+        if focus_key
+            and type(item.value) == "string"
+            and url.canonical_url(item.value) == focus_key
+        then
+            focus_index = #items
         end
 
         if not first_content then
@@ -948,11 +955,7 @@ local function build_menu_data()
     end
 
     -- Resolve the one-shot cursor target requested by navigate_to().
-    local selection_index = nil
-
-    if pending_focus_url then
-        selection_index = index_by_value[url.canonical_url(pending_focus_url)]
-    end
+    local selection_index = focus_index
 
     if not selection_index and pending_select_content then
         selection_index = first_content

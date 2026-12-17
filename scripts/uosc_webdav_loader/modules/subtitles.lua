@@ -176,6 +176,17 @@ local function is_utf8_continuation(byte)
 end
 
 
+local function continuation_byte_at(text, index)
+    local byte = text:byte(index)
+
+    if is_utf8_continuation(byte) then
+        return byte
+    end
+
+    return nil
+end
+
+
 local function decode_utf8_at(text, index)
     local first = text:byte(index)
 
@@ -187,25 +198,15 @@ local function decode_utf8_at(text, index)
         return first
     end
 
-    local function continuation(offset)
-        local byte = text:byte(index + offset)
-
-        if is_utf8_continuation(byte) then
-            return byte
-        end
-
-        return nil
-    end
-
     if first >= 0xC2 and first <= 0xDF then
-        local second = continuation(1)
+        local second = continuation_byte_at(text, index + 1)
 
         if second then
             return (first - 0xC0) * 64 + (second - 0x80)
         end
     elseif first >= 0xE0 and first <= 0xEF then
-        local second = continuation(1)
-        local third = continuation(2)
+        local second = continuation_byte_at(text, index + 1)
+        local third = continuation_byte_at(text, index + 2)
 
         if second and third
             and not (first == 0xE0 and second < 0xA0)
@@ -216,9 +217,9 @@ local function decode_utf8_at(text, index)
                 + (third - 0x80)
         end
     elseif first >= 0xF0 and first <= 0xF4 then
-        local second = continuation(1)
-        local third = continuation(2)
-        local fourth = continuation(3)
+        local second = continuation_byte_at(text, index + 1)
+        local third = continuation_byte_at(text, index + 2)
+        local fourth = continuation_byte_at(text, index + 3)
 
         if second and third and fourth
             and not (first == 0xF0 and second < 0x90)
@@ -329,12 +330,12 @@ end
 
 
 local function normalize_separators(text)
-    return tostring(text or ""):lower():gsub("[%s%._]+", "-")
+    return (tostring(text or ""):lower():gsub("[%s%._]+", "-"))
 end
 
 
 local function normalize_code(text)
-    return trim(text):lower():gsub("[%s_]+", "-")
+    return (trim(text):lower():gsub("[%s_]+", "-"))
 end
 
 
@@ -343,29 +344,52 @@ local function filename_stem(name)
 end
 
 
-local function suffix_is_qualifier(remainder, slang)
-    local remainder_text = tostring(remainder or ""):lower()
+local CJK_PUNCTUATION = {
+    "。", "、", "，", "；", "：", "！", "？", "【", "】",
+    "「", "」", "『", "』", "《", "》", "〈", "〉", "（", "）",
+    "～", "　",
+}
 
+
+-- Normalize the --slang list once per match run instead of once per
+-- candidate subtitle and per code lookup.
+local function normalize_slang(slang)
+    local normalized = {}
+
+    for index, raw_code in ipairs(slang or {}) do
+        local code = normalize_code(raw_code)
+
+        if code ~= "" and code ~= "*" then
+            normalized[#normalized + 1] = {
+                index = index,
+                code = code,
+            }
+        end
+    end
+
+    return normalized
+end
+
+
+-- `remainder_text` and every entry in `slang_codes` are already lowercase
+-- and normalized by the caller.
+local function suffix_is_qualifier(remainder_text, slang_codes)
     if remainder_text == "" then
         return false
     end
 
-    for _, punctuation in ipairs({
-        "。", "、", "，", "；", "：", "！", "？", "【", "】",
-        "「", "」", "『", "』", "《", "》", "〈", "〉", "（", "）",
-        "～", "　",
-    }) do
-        remainder_text = remainder_text:gsub(punctuation, ".")
+    -- All CJK punctuation entries are multi-byte; skip 20+ gsub passes for
+    -- the common ASCII-only suffix (".chs", ".en", ...).
+    if remainder_text:find("[\128-\255]") then
+        for _, punctuation in ipairs(CJK_PUNCTUATION) do
+            remainder_text = remainder_text:gsub(punctuation, ".")
+        end
     end
 
     local normalized_remainder = normalize_separators(remainder_text)
 
-    for _, code in ipairs(slang or {}) do
-        code = normalize_code(code)
-
-        if code ~= "" and code ~= "*"
-            and has_token(normalized_remainder, code)
-        then
+    for _, entry in ipairs(slang_codes) do
+        if has_token(normalized_remainder, entry.code) then
             return true
         end
     end
@@ -374,7 +398,6 @@ local function suffix_is_qualifier(remainder, slang)
 
     for token in remainder_text:gmatch("[^%s%._%-%[%]%(%)&+,;]+") do
         found = true
-        token = token:lower()
 
         if QUALIFIER_TOKENS[token]
             or LANGUAGE_TOKENS[token]
@@ -396,10 +419,8 @@ end
 --- The subtitle stem must either equal the media stem or extend it with a
 --- separator followed by recognized language/qualifier tokens. This rejects
 --- unrelated release tags such as ".1080p" or ".WEB-DL".
-local function exact_match(sub_stem, media_stem, slang)
-    sub_stem = tostring(sub_stem or ""):lower()
-    media_stem = tostring(media_stem or ""):lower()
-
+--- Both stems are already lowercased by `match`.
+local function exact_match(sub_stem, media_stem, slang_codes)
     if media_stem == "" then
         return false
     end
@@ -422,17 +443,15 @@ local function exact_match(sub_stem, media_stem, slang)
 
     return suffix_is_qualifier(
         sub_stem:sub(#media_stem + 1),
-        slang
+        slang_codes
     )
 end
 
 
 --- Boundary-aware fuzzy matching. Avoids false positives such as matching
 --- "show.s01e1" against "show.s01e10" or "movie" against "movie2".
+--- Both stems are already lowercased by `match`.
 local function fuzzy_match(sub_stem, media_stem)
-    sub_stem = tostring(sub_stem or ""):lower()
-    media_stem = tostring(media_stem or ""):lower()
-
     if media_stem == "" then
         return false
     end
@@ -481,9 +500,8 @@ end
 
 -- Return the part of the subtitle stem after a boundary-respecting occurrence
 -- of the media stem, or nil when the media stem is not present.
+-- Both stems are already lowercased by the caller.
 local function suffix_after_media(sub_stem, media_stem)
-    media_stem = tostring(media_stem or ""):lower()
-
     if media_stem == "" then
         return nil
     end
@@ -517,9 +535,8 @@ end
 --- in the subtitle stem, or (math.huge, nil) when none matches. When
 --- `media_stem` is provided, only the subtitle suffix after the media name is
 --- inspected so language-like words inside the movie title cannot match.
-local function language_rank(sub_stem, slang, media_stem)
-    sub_stem = tostring(sub_stem or ""):lower()
-
+--- `sub_stem` is already lowercased and `slang_codes` normalized by `match`.
+local function language_rank(sub_stem, slang_codes, media_stem)
     local normalized_stem
 
     if media_stem ~= nil then
@@ -534,15 +551,11 @@ local function language_rank(sub_stem, slang, media_stem)
         normalized_stem = normalize_separators(sub_stem)
     end
 
-    for index, raw_code in ipairs(slang or {}) do
-        local code = normalize_code(raw_code)
-
-        if code ~= "" and code ~= "*" then
-            if has_token(normalized_stem, code)
-                or find_alias_in_text(normalized_stem, code)
-            then
-                return index, code
-            end
+    for _, entry in ipairs(slang_codes) do
+        if has_token(normalized_stem, entry.code)
+            or find_alias_in_text(normalized_stem, entry.code)
+        then
+            return entry.index, entry.code
         end
     end
 
@@ -571,7 +584,7 @@ local function match(media_name, items, opts)
         return {}
     end
 
-    local slang = opts.slang or {}
+    local slang_codes = normalize_slang(opts.slang)
     local candidates = {}
 
     for _, item in ipairs(items or {}) do
@@ -582,7 +595,7 @@ local function match(media_name, items, opts)
         local relevance = 0
         local kind_rank = nil
 
-        if exact_match(sub_stem, media_stem, slang) then
+        if exact_match(sub_stem, media_stem, slang_codes) then
             kind_rank = sub_stem == media_stem and 0 or 1
         elseif fuzzy_match(sub_stem, media_stem) then
             kind_rank = 2
@@ -596,7 +609,11 @@ local function match(media_name, items, opts)
         end
 
         if kind_rank then
-            local rank, language = language_rank(sub_stem, slang, media_stem)
+            local rank, language = language_rank(
+                sub_stem,
+                slang_codes,
+                media_stem
+            )
 
             candidates[#candidates + 1] = {
                 item = item,
@@ -839,7 +856,12 @@ local function on_file_loaded()
 
     scan.list_folder(folder_url, {
         force = false,
-        persist_cache = false,
+        -- Persist this single-folder listing like browser navigation does so
+        -- direct/history playback avoids another PROPFIND after a restart
+        -- within the cache TTL.
+        persist_cache = true,
+        -- Already refreshed at the top of on_file_loaded.
+        refresh_subtitles = false,
         is_cancelled = function()
             return token ~= request_token
         end,

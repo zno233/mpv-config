@@ -69,10 +69,6 @@ local function make_nodes(folder_url, entries)
     local subtitles = {}
     local base_key = url.canonical_url(folder_url)
 
-    -- Pick up runtime changes to mpv's `sub-auto-exts` without reading the
-    -- option separately for every file in the folder listing.
-    config.refresh_subtitle_extensions()
-
     for _, entry in ipairs(entries) do
         local full = url.url_join(folder_url, entry.href)
 
@@ -103,8 +99,8 @@ local function make_nodes(folder_url, entries)
                         key
                     )
                 else
-                    local extension = url.get_extension(full)
                     local name = url.filename_from_url(full)
+                    local extension = url.extension_from_name(name)
 
                     if config.is_subtitle_extension(extension) then
                         -- Keep subtitles out of the media menu, but cache them
@@ -137,7 +133,8 @@ local function make_nodes(folder_url, entries)
 
     table.sort(files, node_less)
     table.sort(folders, node_less)
-    table.sort(subtitles, node_less)
+    -- Subtitles are only consumed by the matcher, which ranks candidates
+    -- itself; keeping them unsorted avoids a pointless sort on sub-heavy folders.
 
     return files, folders, subtitles
 end
@@ -168,6 +165,13 @@ local function list_folder(folder_url, opts, callback)
         end)
 
         return nil
+    end
+
+    -- Pick up runtime changes to mpv's `sub-auto-exts` once per folder
+    -- request instead of once per entry/folder, unless the caller already
+    -- refreshed it for a batch (recursive scan, subtitle auto-load).
+    if opts.refresh_subtitles ~= false then
+        config.refresh_subtitle_extensions()
     end
 
     local handle, start_error
@@ -336,6 +340,9 @@ local function start_recursive_scan(force, opts)
     end
 
     state.cancel_work()
+
+    -- Refresh once for the whole crawl rather than once per folder listing.
+    config.refresh_subtitle_extensions()
 
     local generation = state.request_generation()
 
@@ -591,6 +598,7 @@ local function start_recursive_scan(force, opts)
                 -- listings in memory for this session, but only persist the
                 -- folders the user actually browses to disk.
                 persist_cache = false,
+                refresh_subtitles = false,
                 is_cancelled = is_cancelled,
                 on_handle = state.track_handle,
             }, function(ok, files, folders, _subtitles, err)

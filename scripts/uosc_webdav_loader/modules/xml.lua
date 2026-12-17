@@ -24,6 +24,14 @@ local XML_ENTITIES = {
 local function decode_xml(value)
     value = value or ""
 
+    -- Most field text contains neither XML entities nor CDATA; avoid
+    -- allocating piece/result tables just to return the input unchanged.
+    if not value:find("&", 1, true)
+        and not value:find("<![CDATA[", 1, true)
+    then
+        return value
+    end
+
     local CDATA_OPEN = "<![CDATA["
     local CDATA_CLOSE = "]]>"
     local pieces = {}
@@ -65,7 +73,7 @@ local function decode_xml(value)
     for _, piece in ipairs(pieces) do
         local text = piece.text
 
-        if not piece.cdata then
+        if not piece.cdata and text:find("&", 1, true) then
             text = text:gsub("&(#?[%w]+);", function(entity)
                 if entity:sub(1, 1) == "#" then
                     local number = entity:sub(2)
@@ -112,8 +120,9 @@ local function parse_multistatus(xml)
             "<[%w_%-:]*href[^>]*>(.-)</[%w_%-:]*href%s*>"
         )
 
-        if href and url.trim(href) ~= "" then
-            local href_value = url.trim(href)
+        local href_value = href and url.trim(href) or ""
+
+        if href_value ~= "" then
             local is_dir = block:find("<[%w_%-:]*collection[%s/>]") ~= nil
                 or href_value:sub(-1) == "/"
             local size = block:match(

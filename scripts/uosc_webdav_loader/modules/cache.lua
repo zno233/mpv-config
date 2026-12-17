@@ -273,7 +273,11 @@ local function sanitize_cached_nodes(nodes, is_dir)
                 url = node.url,
                 key = url.canonical_url(node.url),
                 name = name,
-                sort_key = url.natural_sort_key(name),
+                -- Disk cache already stores sort_key; recompute only when
+                -- missing/old format entries lack it.
+                sort_key = type(node.sort_key) == "string"
+                    and node.sort_key
+                    or url.natural_sort_key(name),
                 is_dir = is_dir,
                 size = tonumber(node.size),
                 modified = type(node.modified) == "string"
@@ -546,15 +550,28 @@ local function cache_set(url_value, files, folders, subtitles, persist)
     -- Store copies: the caller keeps its own arrays (it hands them straight
     -- to the menu/state), and later readers get further copies from
     -- cache_get — no array is shared with the cache at any point.
-    remember_in_memory(key, {
+    local entry = {
         time = time,
         files = copy_list(files),
         folders = copy_list(folders),
         subtitles = copy_list(subtitles),
-    })
+    }
+
+    remember_in_memory(key, entry)
 
     if persist ~= false then
-        write_disk_cache(key, files, folders, subtitles, time)
+        -- Defer JSON serialisation and the disk write by one tick so a large
+        -- folder listing can be shown immediately instead of blocking the
+        -- menu callback. `entry` owns copied arrays that are never mutated.
+        mp.add_timeout(0, function()
+            write_disk_cache(
+                key,
+                entry.files,
+                entry.folders,
+                entry.subtitles,
+                time
+            )
+        end)
     end
 end
 
