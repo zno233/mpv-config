@@ -63,11 +63,61 @@ local function build_node(node_url, name, is_dir, size, modified, key)
 end
 
 
-local function make_nodes(folder_url, entries)
+local function make_nodes(
+    folder_url,
+    entries,
+    previous_files,
+    previous_folders,
+    previous_subtitles
+)
     local files = {}
     local folders = {}
     local subtitles = {}
     local base_key = url.canonical_url(folder_url)
+
+    -- Reuse unchanged node tables while building, before natural_sort_key()
+    -- and hint/icon display caches are recomputed. The menu display cache is
+    -- keyed by node table, so this keeps both sorting and rendering cheap
+    -- when a refreshed folder only has a few changed entries.
+    local previous_by_key = {}
+
+    local function remember_previous(previous_nodes)
+        for _, node in ipairs(previous_nodes or {}) do
+            local key = node.key or node.url
+
+            if key then
+                previous_by_key[key] = node
+            end
+        end
+    end
+
+    if previous_files or previous_folders or previous_subtitles then
+        remember_previous(previous_files)
+        remember_previous(previous_folders)
+        remember_previous(previous_subtitles)
+    end
+
+    local function reused_node(
+        previous,
+        node_url,
+        name,
+        is_dir,
+        size,
+        modified,
+        key
+    )
+        if previous
+            and previous.url == node_url
+            and previous.name == name
+            and previous.is_dir == is_dir
+            and previous.size == size
+            and previous.modified == modified
+        then
+            return previous
+        end
+
+        return build_node(node_url, name, is_dir, size, modified, key)
+    end
 
     for _, entry in ipairs(entries) do
         local full = url.url_join(folder_url, entry.href)
@@ -83,6 +133,8 @@ local function make_nodes(folder_url, entries)
                 and key ~= ""
                 and url.is_within_root(full, o.url)
             then
+                local previous = previous_by_key[key]
+
                 if entry.is_dir then
                     full = url.normalize_folder_url(full) or full
                     local name = url.filename_from_url(full)
@@ -90,7 +142,8 @@ local function make_nodes(folder_url, entries)
                     -- normalize_folder_url only strips query/fragment and
                     -- ensures a trailing slash, so canonical(normalize(x)) ==
                     -- canonical(x): the key computed above is still valid.
-                    folders[#folders + 1] = build_node(
+                    folders[#folders + 1] = reused_node(
+                        previous,
                         full,
                         name,
                         true,
@@ -106,7 +159,8 @@ local function make_nodes(folder_url, entries)
                         -- Keep subtitles out of the media menu, but cache them
                         -- alongside the folder so playback can find sibling
                         -- subtitle files without another PROPFIND.
-                        subtitles[#subtitles + 1] = build_node(
+                        subtitles[#subtitles + 1] = reused_node(
+                            previous,
                             full,
                             name,
                             false,
@@ -117,7 +171,8 @@ local function make_nodes(folder_url, entries)
                     elseif ext_set_empty or ext_set[extension] then
                         -- `full` is not rewritten for files, so the `key`
                         -- computed above can be reused instead of re-canonicalizing.
-                        files[#files + 1] = build_node(
+                        files[#files + 1] = reused_node(
+                            previous,
                             full,
                             name,
                             false,
@@ -140,6 +195,29 @@ local function make_nodes(folder_url, entries)
 end
 
 
+local function parse_folder_response(folder_url, body, previous)
+    if not body or url.trim(body) == "" then
+        return nil, nil, nil, "Empty PROPFIND response"
+    end
+
+    local entries, parse_error = xml.parse_multistatus(body)
+
+    if not entries then
+        return nil, nil, nil, parse_error
+    end
+
+    local files, folders, subtitles = make_nodes(
+        folder_url,
+        entries,
+        previous and previous.files,
+        previous and previous.folders,
+        previous and previous.subtitles
+    )
+
+    return files, folders, subtitles, nil
+end
+
+
 ----------------------------------------------------------------------
 -- Single-folder listing (with cache)
 ----------------------------------------------------------------------
@@ -147,9 +225,33 @@ end
 local function list_folder(folder_url, opts, callback)
     opts = opts or {}
 
-    local cached = not opts.force and cache.cache_get(folder_url)
+    local cached, cached_is_stale = nil, false
 
-    if cached then
+    if opts.stale_while_revalidate then
+        -- Read fresh or stale up front; stale listings are painted at once
+        -- and refreshed below.
+        cached, cached_is_stale = cache.cache_get(folder_url, true)
+    elseif not opts.force then
+        cached = cache.cache_get(folder_url)
+    end
+
+    local function deliver_cached(meta)
+        if opts.sync_cache then
+            if opts.is_cancelled and opts.is_cancelled() then
+                return
+            end
+
+            callback(
+                true,
+                cached.files,
+                cached.folders,
+                cached.subtitles or {},
+                nil,
+                meta
+            )
+            return
+        end
+
         mp.add_timeout(0, function()
             if opts.is_cancelled and opts.is_cancelled() then
                 return
@@ -160,11 +262,36 @@ local function list_folder(folder_url, opts, callback)
                 cached.files,
                 cached.folders,
                 cached.subtitles or {},
-                nil
+                nil,
+                meta
             )
         end)
+    end
 
+    if cached and not opts.force and not cached_is_stale then
+        deliver_cached({ stale = false })
         return nil
+    end
+
+    local served_stale = false
+
+    if opts.stale_while_revalidate
+        and cached
+        and (opts.force or cached_is_stale)
+    then
+        served_stale = true
+        deliver_cached({ stale = true })
+    end
+
+    local function deliver_error(err, status)
+        callback(
+            false,
+            nil,
+            nil,
+            nil,
+            err or "request failed",
+            { stale_served = served_stale, status = tonumber(status) }
+        )
     end
 
     -- Pick up runtime changes to mpv's `sub-auto-exts` once per folder
@@ -186,23 +313,20 @@ local function list_folder(folder_url, opts, callback)
         end
 
         if not ok then
-            callback(false, nil, nil, nil, err or "request failed")
+            deliver_error(err, status)
             return
         end
 
-        if not body or url.trim(body) == "" then
-            callback(false, nil, nil, nil, "Empty PROPFIND response")
+        local files, folders, subtitles, parse_error = parse_folder_response(
+            folder_url,
+            body,
+            cached
+        )
+
+        if parse_error then
+            deliver_error(parse_error, status)
             return
         end
-
-        local entries, parse_error = xml.parse_multistatus(body)
-
-        if not entries then
-            callback(false, nil, nil, nil, parse_error)
-            return
-        end
-
-        local files, folders, subtitles = make_nodes(folder_url, entries)
 
         cache.cache_set(
             folder_url,
@@ -211,11 +335,18 @@ local function list_folder(folder_url, opts, callback)
             subtitles,
             opts.persist_cache ~= false
         )
-        callback(true, files, folders, subtitles, nil)
+        callback(
+            true,
+            files,
+            folders,
+            subtitles,
+            nil,
+            { stale = false, background = served_stale }
+        )
     end)
 
     if not handle then
-        callback(false, nil, nil, nil, start_error or "Failed to start curl")
+        deliver_error(start_error or "Failed to start curl")
         return nil
     end
 
@@ -224,80 +355,6 @@ local function list_folder(folder_url, opts, callback)
     end
 
     return handle
-end
-
-
-----------------------------------------------------------------------
--- Scheduler
-----------------------------------------------------------------------
-
-local function new_scheduler(limit)
-    return {
-        limit = limit,
-        active = 0,
-        queue = {},
-        head = 1,
-        tail = 0,
-        running = false,
-    }
-end
-
-
-local function scheduler_run(scheduler)
-    if scheduler.running then
-        return
-    end
-
-    scheduler.running = true
-
-    while scheduler.active < scheduler.limit
-        and scheduler.head <= scheduler.tail
-    do
-        local task = scheduler.queue[scheduler.head]
-        scheduler.queue[scheduler.head] = nil
-        scheduler.head = scheduler.head + 1
-        scheduler.active = scheduler.active + 1
-
-        local released = false
-
-        local function release()
-            if released then
-                return
-            end
-
-            released = true
-            scheduler.active = scheduler.active - 1
-
-            -- Avoid recursive scheduler_run calls when a task completes
-            -- synchronously (e.g. a request fails before returning). The
-            -- outer loop will pick up the next queued task.
-            if not scheduler.running then
-                scheduler_run(scheduler)
-            end
-        end
-
-        local ok, err = pcall(task, release)
-
-        if not ok then
-            release()
-            msg.error("WebDAV scan task error: " .. tostring(err))
-        end
-    end
-
-    if scheduler.head > scheduler.tail then
-        scheduler.queue = {}
-        scheduler.head = 1
-        scheduler.tail = 0
-    end
-
-    scheduler.running = false
-end
-
-
-local function scheduler_push(scheduler, task)
-    scheduler.tail = scheduler.tail + 1
-    scheduler.queue[scheduler.tail] = task
-    scheduler_run(scheduler)
 end
 
 
@@ -352,6 +409,7 @@ local function start_recursive_scan(force, opts)
         finished = false,
         pending = 0,
         folders_scanned = 0,
+        started = 0,
         files = {},
         file_set = {},
         folders = {},
@@ -360,7 +418,15 @@ local function start_recursive_scan(force, opts)
         errors = {},
         root = root,
         limit_reached = false,
-        scheduler = new_scheduler(o.max_concurrent),
+        queue = {},
+        queue_head = 1,
+        queue_tail = 0,
+        batch_active = false,
+        -- libcurl reuses connections for URLs queued inside one `curl
+        -- --parallel` invocation. Allow several concurrency waves per batch so
+        -- wide levels actually benefit from connection reuse, while keeping
+        -- each batch bounded for responsive progress updates.
+        batch_limit = math.max(1, math.min(64, o.max_concurrent * 4)),
         last_progress = 0,
         -- Set whenever a matched file/folder is appended, so the 1 Hz
         -- progress tick can skip the O(n log n) re-sort when nothing new
@@ -368,9 +434,23 @@ local function start_recursive_scan(force, opts)
         results_dirty = false,
     }
 
+    -- state.cancel_work only invokes this callback and then aborts tracked
+    -- handles (including an in-flight batch curl process).
+    function context.cancel()
+        context.cancelled = true
+        context.queue = {}
+        context.queue_head = 1
+        context.queue_tail = 0
+        context.pending = 0
+        context.batch_active = false
+    end
+
     state.set_crawl(context)
     state.set_view(is_search and "search" or "all")
     state.set_loading(true)
+    state.set_cache_stale(false)
+    state.set_refreshing(false)
+    state.set_refresh_error(nil)
     state.clear_error()
     state.clear_errors()
     state.set_files({})
@@ -482,48 +562,6 @@ local function start_recursive_scan(force, opts)
         end
     end
 
-    local function task_done()
-        if context.cancelled or state.is_stale(generation) then
-            return
-        end
-
-        context.pending = context.pending - 1
-
-        if context.pending <= 0 then
-            finish()
-        end
-    end
-
-    local function push(task)
-        context.pending = context.pending + 1
-
-        scheduler_push(context.scheduler, function(release)
-            local finished = false
-
-            local function done()
-                if finished then
-                    return
-                end
-
-                finished = true
-                release()
-                task_done()
-            end
-
-            if is_cancelled() then
-                done()
-                return
-            end
-
-            local ok, err = pcall(task, done)
-
-            if not ok then
-                msg.error("WebDAV scan task error: " .. tostring(err))
-                done()
-            end
-        end)
-    end
-
     local function maybe_update_progress()
         local now = mp.get_time()
 
@@ -556,9 +594,7 @@ local function start_recursive_scan(force, opts)
         bus.send_menu(false)
     end
 
-    local crawl_folder
-
-    crawl_folder = function(folder_url, depth, relative)
+    local function enqueue_folder(folder_url, depth, relative)
         if is_cancelled() then
             return
         end
@@ -575,7 +611,7 @@ local function start_recursive_scan(force, opts)
 
         context.visited[key] = true
 
-        if context.folders_scanned + context.pending >= o.max_folders then
+        if context.started >= o.max_folders then
             if not context.limit_reached then
                 context.limit_reached = true
                 add_scan_error(
@@ -591,96 +627,230 @@ local function start_recursive_scan(force, opts)
             return
         end
 
-        push(function(done)
-            list_folder(folder_url, {
-                force = force,
-                -- A recursive scan can visit thousands of folders. Keep those
-                -- listings in memory for this session, but only persist the
-                -- folders the user actually browses to disk.
-                persist_cache = false,
-                refresh_subtitles = false,
-                is_cancelled = is_cancelled,
-                on_handle = state.track_handle,
-            }, function(ok, files, folders, _subtitles, err)
+        context.started = context.started + 1
+        context.pending = context.pending + 1
+        context.queue_tail = context.queue_tail + 1
+        context.queue[context.queue_tail] = {
+            url = folder_url,
+            depth = depth,
+            relative = relative,
+        }
+    end
+
+    local function complete_job(job, ok, files, folders, err)
+        if is_cancelled() then
+            return
+        end
+
+        context.folders_scanned = context.folders_scanned + 1
+
+        if not ok then
+            add_scan_error(context, job.url, err or "request failed")
+        else
+            for _, node in ipairs(files or {}) do
+                if not is_search
+                    or node.name:lower():find(search_query, 1, true)
+                then
+                    add_unique(context.file_set, context.files,
+                        node.key, {
+                            url = node.url,
+                            key = node.key,
+                            name = node.name,
+                            sort_key = job.relative ~= ""
+                                and url.natural_sort_key(
+                                    job.relative .. "/" .. node.name
+                                )
+                                or node.sort_key,
+                            relative = job.relative,
+                            size = node.size,
+                            modified = node.modified,
+                        })
+                end
+            end
+
+            if job.depth < o.max_depth then
+                for _, folder in ipairs(folders or {}) do
+                    local child_relative
+
+                    if job.relative == "" then
+                        child_relative = folder.name
+                    else
+                        child_relative = job.relative .. "/" .. folder.name
+                    end
+
+                    if is_search
+                        and folder.name:lower():find(
+                            search_query,
+                            1,
+                            true
+                        )
+                    then
+                        add_unique(context.folder_set,
+                            context.folders, folder.key, {
+                                url = folder.url,
+                                key = folder.key,
+                                name = folder.name,
+                                sort_key = url.natural_sort_key(
+                                    child_relative
+                                ),
+                                relative = job.relative,
+                                is_dir = true,
+                                modified = folder.modified,
+                            })
+                    end
+
+                    enqueue_folder(
+                        folder.url,
+                        job.depth + 1,
+                        child_relative
+                    )
+                end
+            end
+        end
+
+        maybe_update_progress()
+        context.pending = math.max(0, context.pending - 1)
+
+        if context.pending == 0 then
+            finish()
+        end
+    end
+
+    local pump
+
+    pump = function()
+        if context.batch_active or context.finished or is_cancelled() then
+            return
+        end
+
+        local network_jobs = {}
+        local network_urls = {}
+        local dequeued = 0
+
+        while context.queue_head <= context.queue_tail
+            and dequeued < context.batch_limit
+        do
+            local job = context.queue[context.queue_head]
+            context.queue[context.queue_head] = nil
+            context.queue_head = context.queue_head + 1
+            dequeued = dequeued + 1
+
+            -- Recursive scans can visit thousands of folders. Keep those
+            -- listings in memory for this session, but only persist folders
+            -- the user actually browses to disk.
+            local cached = not force and cache.cache_get(job.url)
+
+            if cached then
+                mp.add_timeout(0, function()
+                    if is_cancelled() then
+                        return
+                    end
+
+                    complete_job(
+                        job,
+                        true,
+                        cached.files,
+                        cached.folders,
+                        nil
+                    )
+                    pump()
+                end)
+            else
+                network_jobs[#network_jobs + 1] = job
+                network_urls[#network_urls + 1] = job.url
+            end
+        end
+
+        if #network_jobs == 0 then
+            return
+        end
+
+        context.batch_active = true
+
+        local handle
+        local start_error
+        local callback_finished = false
+
+        handle, start_error = http.propfind_batch(
+            network_urls,
+            function(results)
+                callback_finished = true
+                context.batch_active = false
+
+                if handle then
+                    state.track_handle(handle, true)
+                end
+
                 if is_cancelled() then
-                    done()
                     return
                 end
 
-                context.folders_scanned = context.folders_scanned + 1
+                for index, job in ipairs(network_jobs) do
+                    local result = results[index] or {
+                        ok = false,
+                        err = "missing batch response",
+                    }
 
-                if not ok then
-                    add_scan_error(context, folder_url, err or "request failed")
-                else
-                    for _, node in ipairs(files or {}) do
-                        if not is_search
-                            or node.name:lower():find(search_query, 1, true)
-                        then
-                            add_unique(context.file_set, context.files,
-                                node.key, {
-                                    url = node.url,
-                                    key = node.key,
-                                    name = node.name,
-                                    sort_key = relative ~= ""
-                                        and url.natural_sort_key(
-                                            relative .. "/" .. node.name
-                                        )
-                                        or node.sort_key,
-                                    relative = relative,
-                                    size = node.size,
-                                    modified = node.modified,
-                                })
-                        end
-                    end
+                    if result.ok then
+                        local files, folders, subtitles, parse_error =
+                            parse_folder_response(job.url, result.body)
 
-                    if depth < o.max_depth then
-                        for _, folder in ipairs(folders or {}) do
-                            local child_relative
-
-                            if relative == "" then
-                                child_relative = folder.name
-                            else
-                                child_relative = relative .. "/" .. folder.name
-                            end
-
-                            if is_search
-                                and folder.name:lower():find(
-                                    search_query,
-                                    1,
-                                    true
-                                )
-                            then
-                                add_unique(context.folder_set,
-                                    context.folders, folder.key, {
-                                        url = folder.url,
-                                        key = folder.key,
-                                        name = folder.name,
-                                        sort_key = url.natural_sort_key(
-                                            child_relative
-                                        ),
-                                        relative = relative,
-                                        is_dir = true,
-                                        modified = folder.modified,
-                                    })
-                            end
-
-                            crawl_folder(
-                                folder.url,
-                                depth + 1,
-                                child_relative
+                        if parse_error then
+                            complete_job(
+                                job,
+                                false,
+                                nil,
+                                nil,
+                                parse_error
                             )
+                        else
+                            cache.cache_set(
+                                job.url,
+                                files,
+                                folders,
+                                subtitles,
+                                false
+                            )
+                            complete_job(job, true, files, folders, nil)
                         end
+                    else
+                        complete_job(
+                            job,
+                            false,
+                            nil,
+                            nil,
+                            result.err
+                        )
                     end
                 end
 
-                maybe_update_progress()
-                done()
-            end)
-        end)
+                pump()
+            end
+        )
+
+        if callback_finished then
+            -- Synchronous completion: never track an already-finished handle.
+            return
+        end
+
+        if not handle then
+            context.batch_active = false
+            local message = start_error or "Failed to start curl"
+
+            for _, job in ipairs(network_jobs) do
+                complete_job(job, false, nil, nil, message)
+            end
+
+            pump()
+            return
+        end
+
+        state.track_handle(handle)
     end
 
     bus.activate_loading_view(reset)
-    crawl_folder(root, 0, "")
+    enqueue_folder(root, 0, "")
+    pump()
 end
 
 M.list_folder = list_folder

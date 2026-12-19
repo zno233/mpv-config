@@ -229,7 +229,6 @@ end
 
 
 M.sync_added_from_playlist = sync_added_from_playlist
-M.set_playlist_titles = set_playlist_titles
 M.handle_playlist_ready = handle_playlist_ready
 M.play_file = play_file
 M.queue_file = queue_file

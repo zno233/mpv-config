@@ -137,31 +137,46 @@ local function node_hint(node, include_relative)
 end
 
 
-local function file_actions(node)
-    -- `build_node` / `sanitize_cached_nodes` always set `node.key`; no need to
-    -- re-canonicalize on every menu rebuild.
-    local added = state.is_added(node.url)
-    local selected = state.is_selected(node.url)
+-- Four immutable action templates keyed by [added][selected]. Menu rows only
+-- serialize these tables to JSON; reusing them avoids allocating three action
+-- tables for every file row on every 1 Hz scan rebuild.
+local FILE_ACTIONS = {}
 
-    return {
-        {
-            name = "play",
-            icon = "play_arrow",
-            label = "Play",
-        },
-        {
-            name = "queue",
-            icon = added and "playlist_add_check" or "playlist_add",
-            label = added and "Already in playlist" or "Add to playlist",
-        },
-        {
-            name = "select",
-            icon = selected
-                and "check_box"
-                or "check_box_outline_blank",
-            label = selected and "Deselect" or "Select",
-        },
-    }
+for _, added in ipairs({ false, true }) do
+    local added_index = added and 1 or 0
+    FILE_ACTIONS[added_index] = {}
+
+    for _, selected in ipairs({ false, true }) do
+        local selected_index = selected and 1 or 0
+        FILE_ACTIONS[added_index][selected_index] = {
+            {
+                name = "play",
+                icon = "play_arrow",
+                label = "Play",
+            },
+            {
+                name = "queue",
+                icon = added and "playlist_add_check" or "playlist_add",
+                label = added and "Already in playlist" or "Add to playlist",
+            },
+            {
+                name = "select",
+                icon = selected
+                    and "check_box"
+                    or "check_box_outline_blank",
+                label = selected and "Deselect" or "Select",
+            },
+        }
+    end
+end
+
+
+local function file_actions(node)
+    local key = node.key or url.canonical_url(node.url)
+    local added = state.is_added_key(key)
+    local selected = state.is_selected_key(key)
+
+    return FILE_ACTIONS[added and 1 or 0][selected and 1 or 0]
 end
 
 
@@ -208,19 +223,21 @@ local function close_menu()
 
     -- Capture the current directory before teardown: reset_browser_state
     -- clears current_url, so cleanup must run against the saved value.
-    local current_url = state.get_current_url()
-
     if state.is_menu_opened() then
         state.inc_pending_closes()
     end
 
-    state.cancel_work()
+    local was_stale = state.is_cache_stale()
+    local closed_url = state.close_session(function()
+        mp.commandv("script-message-to", "uosc", "close-menu", MENU_TYPE)
+    end)
 
-    mp.commandv("script-message-to", "uosc", "close-menu", MENU_TYPE)
-
-    state.reset_browser_state()
-
-    cache.close_cleanup(current_url)
+    -- An unconfirmed stale listing must not become last_directory.
+    if was_stale then
+        cache.close_cleanup(nil)
+    else
+        cache.close_cleanup(closed_url)
+    end
 end
 
 
@@ -228,7 +245,222 @@ end
 -- Navigation
 ----------------------------------------------------------------------
 
-local function navigate_to(folder_url, opts)
+-- A background refresh reuses unchanged node tables during make_nodes, so
+-- identity comparison detects an unchanged listing without scanning every
+-- metadata field again.
+local function same_node_lists(current, incoming)
+    if #current ~= #incoming then
+        return false
+    end
+
+    for index = 1, #current do
+        if current[index] ~= incoming[index] then
+            return false
+        end
+    end
+
+    return true
+end
+
+
+local function publish_listing(files, folders)
+    state.set_loading(false)
+    state.set_files(files or {})
+    state.set_folders(folders or {})
+    state.set_folder_set({})
+
+    local new_folder_set = {}
+
+    for _, node in ipairs(state.get_folders()) do
+        new_folder_set[node.key] = true
+    end
+
+    state.set_folder_set(new_folder_set)
+    state.set_progress(nil)
+end
+
+
+local function send_navigation_menu(nav)
+    local reset = not nav.initial_menu_sent and not nav.is_refresh
+    nav.initial_menu_sent = true
+    bus.send_menu(reset)
+end
+
+
+local navigate_to
+
+
+local function is_definitive_failure(status)
+    status = tonumber(status)
+
+    return status == 401
+        or status == 403
+        or status == 404
+        or status == 405
+        or status == 410
+end
+
+
+local function handle_navigation_error(nav, err)
+    local folder_url = nav.folder_url
+    local opts = nav.opts
+    local meta = nav.meta or {}
+    local status = tonumber(meta.status)
+    local definitive = status ~= nil and is_definitive_failure(status)
+    local stale_was_served = nav.served_stale or meta.stale_served == true
+
+    if definitive then
+        -- The folder no longer exists or is no longer accessible; do not let
+        -- a cached listing or remembered last directory resurrect it.
+        cache.invalidate_directory(folder_url)
+    end
+
+    -- A transient background refresh failure keeps the usable cached
+    -- listing, but surfaces the failure in the menu and allows a retry.
+    if stale_was_served and not definitive then
+        local message = tostring(err or "request failed")
+
+        state.set_refreshing(false)
+        state.set_cache_stale(true)
+        state.set_refresh_error(message)
+        msg.warn(
+            string.format(
+                "WebDAV refresh failed for %s (showing cached listing): %s",
+                folder_url,
+                message
+            )
+        )
+        send_navigation_menu(nav)
+        return
+    end
+
+    state.set_loading(false)
+    state.set_cache_stale(false)
+    state.set_refreshing(false)
+    state.set_refresh_error(nil)
+
+    if opts.fallback and not url.same_url(folder_url, opts.fallback) then
+        msg.warn(
+            string.format(
+                "Saved WebDAV folder is unavailable (%s): %s",
+                folder_url,
+                tostring(err or "request failed")
+            )
+        )
+        notify("WebDAV: saved folder unavailable; opened root.", 4)
+        navigate_to(opts.fallback, {
+            push_history = false,
+            force = false,
+        })
+        return
+    end
+
+    state.set_error(tostring(err or "Folder scan failed"))
+    state.set_files({})
+    state.set_folders({})
+    state.set_folder_set({})
+
+    msg.error(
+        string.format(
+            "WebDAV folder scan failed for %s: %s",
+            folder_url,
+            state.get_error()
+        )
+    )
+
+    send_navigation_menu(nav)
+    notify("WebDAV: " .. state.get_error(), 6)
+end
+
+
+local function handle_navigation_result(nav, ok, files, folders, err, meta)
+    if state.is_stale(nav.generation) then
+        return
+    end
+
+    local folder_url = nav.folder_url
+    local opts = nav.opts
+    nav.meta = meta
+
+    -- Stale-while-revalidate: show the cached listing immediately, then
+    -- publish the refreshed result in a second callback when it arrives.
+    if ok and meta and meta.stale then
+        nav.served_stale = true
+        state.set_cache_stale(true)
+        state.set_refreshing(true)
+        state.set_refresh_error(nil)
+        publish_listing(files, folders)
+
+        if not nav.is_refresh or opts.focus_url then
+            pending_focus_url = opts.focus_url
+            pending_select_content = true
+        end
+
+        send_navigation_menu(nav)
+
+        -- Do not persist the directory until the refresh confirms it still
+        -- exists; a deleted folder must not survive in last_directory.
+        msg.info(
+            string.format(
+                "WebDAV cached listing: %s (%d folders, %d files)",
+                folder_url,
+                #state.get_folders(),
+                #state.get_files()
+            )
+        )
+        return
+    end
+
+    if not ok then
+        handle_navigation_error(nav, err)
+        return
+    end
+
+    state.set_cache_stale(false)
+    state.set_refreshing(false)
+    state.set_refresh_error(nil)
+
+    if nav.served_stale
+        and not opts.focus_url
+        and same_node_lists(state.get_files(), files or {})
+        and same_node_lists(state.get_folders(), folders or {})
+    then
+        msg.verbose(
+            "WebDAV folder listing unchanged: " .. folder_url
+        )
+        -- Rebuild once so the "refreshing/cached" indicator disappears even
+        -- when the listing itself did not change.
+        send_navigation_menu(nav)
+        cache.remember_directory(folder_url)
+        return
+    end
+
+    publish_listing(files, folders)
+
+    -- Select the folder we navigated up from (if any), otherwise the first
+    -- content row, so Enter does something useful right away. A plain refresh
+    -- (or background update after a stale paint) keeps the cursor where the
+    -- user left it.
+    if not nav.served_stale and (not nav.is_refresh or opts.focus_url) then
+        pending_focus_url = opts.focus_url
+        pending_select_content = true
+    end
+
+    send_navigation_menu(nav)
+    cache.remember_directory(folder_url)
+
+    msg.info(
+        string.format(
+            "WebDAV folder loaded: %s (%d folders, %d files)",
+            folder_url,
+            #state.get_folders(),
+            #state.get_files()
+        )
+    )
+end
+
+
+navigate_to = function(folder_url, opts)
     opts = opts or {}
 
     folder_url = url.normalize_folder_url(folder_url)
@@ -275,6 +507,9 @@ local function navigate_to(folder_url, opts)
 
     state.set_view("browse")
     state.set_loading(true)
+    state.set_cache_stale(false)
+    state.set_refreshing(false)
+    state.set_refresh_error(nil)
     state.clear_error()
     state.clear_errors()
     state.set_progress(nil)
@@ -284,94 +519,35 @@ local function navigate_to(folder_url, opts)
     state.set_current_url(folder_url)
     state.set_root_url(url.normalize_folder_url(o.url) or folder_url)
 
-    bus.activate_loading_view(not is_refresh)
+    local nav = {
+        folder_url = folder_url,
+        opts = opts,
+        generation = generation,
+        is_refresh = is_refresh,
+        served_stale = false,
+        initial_menu_sent = false,
+    }
 
     scan.list_folder(folder_url, {
         force = force,
+        stale_while_revalidate = true,
+        -- Paint a cached listing in the same tick as open-menu/update-menu
+        -- instead of first flashing a loading menu and replacing it next tick.
+        sync_cache = true,
         is_cancelled = function()
             return state.is_stale(generation)
         end,
         on_handle = state.track_handle,
-    }, function(ok, files, folders, _subtitles, err)
-        if state.is_stale(generation) then
-            return
-        end
-
-        state.set_loading(false)
-
-        if not ok then
-            if opts.fallback and not url.same_url(folder_url, opts.fallback) then
-                msg.warn(
-                    string.format(
-                        "Saved WebDAV folder is unavailable (%s): %s",
-                        folder_url,
-                        tostring(err or "request failed")
-                    )
-                )
-                notify(
-                    "WebDAV: saved folder unavailable; opened root.",
-                    4
-                )
-                navigate_to(opts.fallback, {
-                    push_history = false,
-                    force = false,
-                })
-                return
-            end
-
-            state.set_error(tostring(err or "Folder scan failed"))
-            state.set_files({})
-            state.set_folders({})
-            state.set_folder_set({})
-
-            msg.error(
-                string.format(
-                    "WebDAV folder scan failed for %s: %s",
-                    folder_url,
-                    state.get_error()
-                )
-            )
-
-            bus.send_menu(false)
-            notify("WebDAV: " .. state.get_error(), 6)
-            return
-        end
-
-        state.set_files(files or {})
-        state.set_folders(folders or {})
-        state.set_folder_set({})
-
-        local new_folder_set = {}
-        for _, node in ipairs(state.get_folders()) do
-            new_folder_set[node.key] = true
-        end
-        state.set_folder_set(new_folder_set)
-
-        state.set_progress(nil)
-
-        -- Select the folder we navigated up from (if any), otherwise the
-        -- first content row, so Enter does something useful right away. A
-        -- plain refresh keeps the cursor where the user left it.
-        if not is_refresh or opts.focus_url then
-            pending_focus_url = opts.focus_url
-            pending_select_content = true
-        end
-
-        bus.send_menu(false)
-        cache.remember_directory(folder_url)
-
-        local folders_list = state.get_folders()
-        local files_list = state.get_files()
-
-        msg.info(
-            string.format(
-                "WebDAV folder loaded: %s (%d folders, %d files)",
-                folder_url,
-                #folders_list,
-                #files_list
-            )
-        )
+    }, function(ok, files, folders, _subtitles, err, meta)
+        handle_navigation_result(nav, ok, files, folders, err, meta)
     end)
+
+    -- No synchronous cache callback: open/update the loading view now. If a
+    -- fallback navigation replaced this request, the generation guard skips.
+    if not nav.initial_menu_sent and not state.is_stale(generation) then
+        nav.initial_menu_sent = true
+        bus.activate_loading_view(not is_refresh)
+    end
 end
 
 
@@ -410,13 +586,8 @@ local function go_back()
         return
     end
 
-    if state.is_loading() and state.get_view() == "all" then
-        -- A recursive scan is running; abort it and return to folder mode.
-        navigate_to(state.get_root_url(), { push_history = false })
-        return
-    end
-
     if state.get_view() == "all" then
+        -- Leave (or abort) the recursive scan and return to folder mode.
         navigate_to(state.get_root_url(), { push_history = false })
         return
     end
@@ -500,6 +671,9 @@ local function open_search_view()
     state.set_current_url(origin)
     state.set_root_url(url.normalize_folder_url(o.url) or origin)
     state.set_loading(false)
+    state.set_cache_stale(false)
+    state.set_refreshing(false)
+    state.set_refresh_error(nil)
     state.set_files({})
     state.set_folders({})
     state.set_folder_set({})
@@ -767,11 +941,15 @@ local function build_menu_data()
             })
         end
 
+        local refreshing = state.is_refreshing()
+        local busy = state.is_loading() or refreshing
+
         append_item({
             title = state.is_loading()
                 and (state.get_view() == "browse" and "Refreshing…" or "Scanning…")
+                or refreshing and "Refreshing…"
                 or "Refresh",
-            icon = state.is_loading() and "spinner" or "refresh",
+            icon = busy and "spinner" or "refresh",
             value = COMMAND_PREFIX .. "refresh",
             keep_open = true,
         })
@@ -839,6 +1017,17 @@ local function build_menu_data()
             end
         end
 
+        if state.get_refresh_error() and not state.is_loading() then
+            append_item({
+                title = "Refresh failed (showing cached listing)",
+                icon = "warning",
+                hint = url.truncated_utf8(state.get_refresh_error(), 72),
+                muted = true,
+                selectable = false,
+                value = "ignore",
+            })
+        end
+
         if #state.get_errors() > 0 then
             append_item({
                 title = string.format(
@@ -901,6 +1090,16 @@ local function build_menu_data()
                 #state.get_folders(),
                 #state.get_files()
             )
+        end
+
+        if state.is_cache_stale() then
+            footnote[#footnote + 1] = state.is_refreshing()
+                and "cached listing · refreshing"
+                or "cached listing"
+        end
+
+        if state.get_refresh_error() and not state.is_loading() then
+            footnote[#footnote + 1] = "refresh failed"
         end
 
         if selected_count > 0 then
@@ -994,9 +1193,5 @@ M.switch_mode = switch_mode
 M.open_search_view = open_search_view
 M.handle_search = handle_search
 M.build_menu_data = build_menu_data
-M.file_item = file_item
-M.file_actions = file_actions
-M.item_hint = item_hint
-M.media_icon = media_icon
 
 return M

@@ -278,6 +278,10 @@ local function normalize_folder_url(url)
     local rest = url:sub(#lower_scheme + 1)
     local authority, path = rest:match("^([^/]*)(.*)$")
 
+    if not authority or authority == "" or authority:find("%s") then
+        return nil
+    end
+
     url = lower_scheme
         .. authority
         .. normalize_path_segments(path)
@@ -563,10 +567,7 @@ end
 M.trim = trim
 M.clamp = clamp
 M.utf8_char = utf8_char
-M.percent_decode = percent_decode
 M.url_encode_component = url_encode_component
-M.strip_query = strip_query
-M.url_path = url_path
 M.strip_userinfo = strip_userinfo
 M.canonical_url = canonical_url
 M.same_url = same_url

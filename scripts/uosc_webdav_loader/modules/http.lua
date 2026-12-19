@@ -120,30 +120,42 @@ local function with_auth(url_value)
 end
 
 
-local function propfind(url_value, callback)
-    local args = {
-        curl_binary,
-        "--silent",
-        "--show-error",
-        "--location",
-        "--max-redirs", "5",
-        "--compressed",
-        "--connect-timeout", tostring(o.connect_timeout),
-        "--max-time", tostring(o.max_time),
-        "--request", "PROPFIND",
-        "--header", "Depth: 1",
-        "--header", "Content-Type: application/xml; charset=utf-8",
-        "--header", "Accept: application/xml",
-        "--data-binary", PROPFIND_BODY,
-        "--write-out", "\n__WEBDAV_STATUS__:%{http_code}",
-    }
+local function append_propfind_args(args, url_value)
+    args[#args + 1] = "--silent"
+    args[#args + 1] = "--show-error"
+    args[#args + 1] = "--location"
+    args[#args + 1] = "--max-redirs"
+    args[#args + 1] = "5"
+    args[#args + 1] = "--compressed"
+    args[#args + 1] = "--connect-timeout"
+    args[#args + 1] = tostring(o.connect_timeout)
+    args[#args + 1] = "--max-time"
+    args[#args + 1] = tostring(o.max_time)
+    args[#args + 1] = "--request"
+    args[#args + 1] = "PROPFIND"
+    args[#args + 1] = "--header"
+    args[#args + 1] = "Depth: 1"
+    args[#args + 1] = "--header"
+    args[#args + 1] = "Content-Type: application/xml; charset=utf-8"
+    args[#args + 1] = "--header"
+    args[#args + 1] = "Accept: application/xml"
+    args[#args + 1] = "--data-binary"
+    args[#args + 1] = PROPFIND_BODY
 
     if o.user ~= "" and url.is_within_root(url_value, o.url) then
         args[#args + 1] = "--basic"
         args[#args + 1] = "--user"
         args[#args + 1] = o.user .. ":" .. o.pass
     end
+end
 
+
+local function propfind(url_value, callback)
+    local args = { curl_binary }
+
+    append_propfind_args(args, url_value)
+    args[#args + 1] = "--write-out"
+    args[#args + 1] = "\n__WEBDAV_STATUS__:%{http_code}"
     args[#args + 1] = "--url"
     args[#args + 1] = url_value
 
@@ -221,8 +233,177 @@ local function propfind(url_value, callback)
 end
 
 
+-- Batched sibling-folder PROPFINDs in one curl multi process. Running many
+-- URLs through `--parallel` lets libcurl reuse already-open HTTP/TLS
+-- connections between them instead of paying a fresh handshake for every
+-- folder. Response bodies go to per-request temp files while write-out
+-- markers on stdout identify each HTTP status.
+local BATCH_MARKER = "__WEBDAV_BATCH__:"
+
+
+local function remove_temp_files(paths)
+    for _, path in ipairs(paths) do
+        pcall(os.remove, path)
+    end
+end
+
+
+local function propfind_batch(url_values, callback)
+    local count = #url_values
+
+    if count == 0 then
+        mp.add_timeout(0, function()
+            callback({})
+        end)
+        return nil
+    end
+
+    local temp_paths = {}
+
+    for index = 1, count do
+        local ok, path = pcall(os.tmpname)
+
+        if not ok or type(path) ~= "string" or path == "" then
+            remove_temp_files(temp_paths)
+            return nil, "Failed to create temporary file for batch request"
+        end
+
+        temp_paths[index] = path
+    end
+
+    local args = {
+        curl_binary,
+        "--parallel",
+        "--parallel-max",
+        tostring(math.max(1, math.min(count, o.max_concurrent))),
+    }
+
+    for index, url_value in ipairs(url_values) do
+        if index > 1 then
+            args[#args + 1] = "--next"
+        end
+
+        append_propfind_args(args, url_value)
+        args[#args + 1] = "--output"
+        args[#args + 1] = temp_paths[index]
+        args[#args + 1] = "--write-out"
+        args[#args + 1] = "\n" .. BATCH_MARKER
+            .. tostring(index) .. ":%{http_code}\n"
+        args[#args + 1] = "--url"
+        args[#args + 1] = url_value
+    end
+
+    local finished = false
+
+    local function finish(success, result)
+        if finished then
+            return
+        end
+
+        finished = true
+
+        local statuses = {}
+        local stdout = success and result and result.stdout or ""
+
+        for index, status in stdout:gmatch(
+            BATCH_MARKER .. "(%d+):(%d+)"
+        ) do
+            statuses[tonumber(index)] = tonumber(status)
+        end
+
+        local stderr = success and result and url.trim(result.stderr or "")
+            or ""
+        local exit_code = success and result and tonumber(result.status) or nil
+        local fallback_error
+
+        if not success or not result then
+            fallback_error = "curl failed to start"
+        else
+            local detail = stderr ~= ""
+                and url.truncated_utf8(stderr, 180)
+                or "no error output"
+
+            if exit_code and exit_code ~= 0 then
+                fallback_error = string.format(
+                    "curl exit code %s: %s",
+                    tostring(exit_code),
+                    detail
+                )
+            else
+                fallback_error = "curl request failed: " .. detail
+            end
+        end
+
+        local results = {}
+
+        for index = 1, count do
+            local body = nil
+            local file = io.open(temp_paths[index], "rb")
+
+            if file then
+                body = file:read("*a")
+                file:close()
+            end
+
+            local status = statuses[index]
+
+            if status and status >= 100 then
+                local error_message = http_error(status)
+
+                if error_message then
+                    results[index] = {
+                        ok = false,
+                        body = body,
+                        status = status,
+                        err = error_message,
+                    }
+                else
+                    results[index] = {
+                        ok = true,
+                        body = body or "",
+                        status = status,
+                        err = nil,
+                    }
+                end
+            else
+                results[index] = {
+                    ok = false,
+                    body = body,
+                    status = status,
+                    err = fallback_error,
+                }
+            end
+        end
+
+        remove_temp_files(temp_paths)
+        callback(results)
+    end
+
+    local ok, handle = pcall(mp.command_native_async, {
+        name = "subprocess",
+        args = args,
+        capture_stdout = true,
+        capture_stderr = true,
+        playback_only = false,
+    }, finish)
+
+    if not ok then
+        remove_temp_files(temp_paths)
+        return nil, tostring(handle)
+    end
+
+    if not handle then
+        remove_temp_files(temp_paths)
+        return nil, "Failed to start curl"
+    end
+
+    return handle
+end
+
+
 M.curl_binary = curl_binary
 M.with_auth = with_auth
 M.propfind = propfind
+M.propfind_batch = propfind_batch
 
 return M

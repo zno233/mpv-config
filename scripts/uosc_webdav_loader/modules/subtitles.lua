@@ -6,7 +6,7 @@ reuses the folder listing (which caches subtitle files separately from media
 files) and adds matching subtitles for the currently loaded WebDAV file,
 including files reached through the browser's playlist.
 
-Matching helpers are pure Lua functions kept separate from the event and
+Matching helpers are pure Lua functions kept together with the event and
 request plumbing below.
 ]]
 
@@ -161,11 +161,6 @@ for _, group in ipairs({
     {"it", "ita", "italian"},
 }) do
     add_alias_group(group)
-end
-
-
-local function trim(text)
-    return (tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
 
@@ -335,7 +330,7 @@ end
 
 
 local function normalize_code(text)
-    return (trim(text):lower():gsub("[%s_]+", "-"))
+    return (url.trim(text):lower():gsub("[%s_]+", "-"))
 end
 
 
@@ -658,47 +653,6 @@ local request_token = 0
 local pending_handle = nil
 
 
-local function read_string_option(name, fallback)
-    local ok, value = pcall(mp.get_property, "options/" .. name)
-
-    if not ok or type(value) ~= "string" then
-        ok, value = pcall(mp.get_property, name)
-    end
-
-    if ok and type(value) == "string" then
-        return value
-    end
-
-    return fallback
-end
-
-
-local function read_list_option(name)
-    local ok, value = pcall(
-        mp.get_property_native,
-        "options/" .. name
-    )
-
-    if not ok or value == nil then
-        ok, value = pcall(mp.get_property, name)
-    end
-
-    local result = {}
-
-    if ok and type(value) == "table" then
-        for _, item in ipairs(value) do
-            result[#result + 1] = tostring(item)
-        end
-    elseif ok and type(value) == "string" then
-        for item in value:gmatch("[^,]+") do
-            result[#result + 1] = url.trim(item)
-        end
-    end
-
-    return result
-end
-
-
 local function existing_subtitle_urls()
     local existing = {}
     local ok, tracks = pcall(mp.get_property_native, "track-list")
@@ -726,7 +680,7 @@ end
 
 
 local function add_matching_subtitles(media_url, subtitle_nodes)
-    local mode = read_string_option("sub-auto", "fuzzy")
+    local mode = config.read_string_option("sub-auto", "fuzzy")
 
     if mode == "no" or mode ~= "exact"
         and mode ~= "fuzzy"
@@ -754,7 +708,7 @@ local function add_matching_subtitles(media_url, subtitle_nodes)
 
     local candidates = match(media_name, eligible, {
         mode = mode,
-        slang = read_list_option("slang"),
+        slang = config.read_list_option("slang"),
     })
 
     local existing = existing_subtitle_urls()
@@ -856,6 +810,10 @@ local function on_file_loaded()
 
     scan.list_folder(folder_url, {
         force = false,
+        -- An expired listing can still provide subtitle candidates while a
+        -- background refresh updates the folder cache for later playback.
+        stale_while_revalidate = true,
+        sync_cache = true,
         -- Persist this single-folder listing like browser navigation does so
         -- direct/history playback avoids another PROPFIND after a restart
         -- within the cache TTL.
@@ -906,6 +864,7 @@ local function init()
 end
 
 
+M.match = match
 M.init = init
 
 return M

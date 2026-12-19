@@ -22,7 +22,7 @@ local o = {
     curl = "", -- empty = auto-detect curl / curl.exe
     connect_timeout = 10,
     max_time = 30,
-    max_concurrent = 4,
+    max_concurrent = 8,
     cache_ttl = 300, -- seconds; 0 disables memory and disk cache
     cache_dir = "~~/_cache/uosc_webdav_loader",
     temp_dir = "", -- empty = <cache_dir>/tmp
@@ -38,7 +38,7 @@ options.read_options(o, "uosc_webdav_loader")
 
 
 -- Clamp numeric options to sane ranges. Bad values here are dangerous:
--- max_concurrent=0 deadlocks the scan scheduler (menu stuck on "loading"),
+-- max_concurrent=0 stalls recursive scan batches (menu stuck on "loading"),
 -- max_folders=0 fails every scan instantly, and a negative timeout is
 -- rejected by curl. Warn when a configured value had to be corrected.
 local function clamp_number(name, minimum, fallback, maximum)
@@ -65,7 +65,7 @@ end
 
 clamp_number("connect_timeout", 1, 10, 3600)
 clamp_number("max_time", 1, 30, 3600)
-clamp_number("max_concurrent", 1, 4, 64)
+clamp_number("max_concurrent", 1, 8, 64)
 clamp_number("cache_ttl", 0, 300, 31536000)
 clamp_number("cache_max_files", 0, 1000, 1000000)
 clamp_number("max_depth", 0, 6, 64)
@@ -88,26 +88,51 @@ local DEFAULT_SUBTITLE_EXTENSIONS = {
     "srv3", "ssa", "sub", "sup", "utf", "utf-8", "utf8", "vtt", "ytt",
 }
 
-local function read_subtitle_extensions()
-    local extensions = {}
+-- Read mpv runtime options so customized subtitle formats/slang work without
+-- duplicating the options/ fallback parsing in each module.
+local function read_string_option(name, fallback)
+    local ok, value = pcall(mp.get_property, "options/" .. name)
+
+    if not ok or type(value) ~= "string" then
+        ok, value = pcall(mp.get_property, name)
+    end
+
+    if ok and type(value) == "string" then
+        return value
+    end
+
+    return fallback
+end
+
+
+local function read_list_option(name)
     local ok, value = pcall(
         mp.get_property_native,
-        "options/sub-auto-exts"
+        "options/" .. name
     )
 
     if not ok or value == nil then
-        ok, value = pcall(mp.get_property, "sub-auto-exts")
+        ok, value = pcall(mp.get_property, name)
     end
 
+    local result = {}
+
     if ok and type(value) == "table" then
-        for _, extension in ipairs(value) do
-            extensions[#extensions + 1] = tostring(extension)
+        for _, item in ipairs(value) do
+            result[#result + 1] = url.trim(tostring(item))
         end
     elseif ok and type(value) == "string" then
-        for extension in value:gmatch("[^,]+") do
-            extensions[#extensions + 1] = extension
+        for item in value:gmatch("[^,]+") do
+            result[#result + 1] = url.trim(item)
         end
     end
+
+    return result
+end
+
+
+local function read_subtitle_extensions()
+    local extensions = read_list_option("sub-auto-exts")
 
     if #extensions == 0 then
         for _, extension in ipairs(DEFAULT_SUBTITLE_EXTENSIONS) do
@@ -154,8 +179,10 @@ local function configuration_error()
         return "Set 'url' in script-opts/uosc_webdav_loader.conf"
     end
 
-    if not url_value:lower():match("^https?://") then
-        return "Invalid 'url': it must start with http:// or https://"
+    if not url_value:lower():match("^https?://")
+        or not url.normalize_folder_url(url_value)
+    then
+        return "Invalid 'url': it must be an http(s) URL with a host"
     end
 
     if o.pass ~= "" and o.user == "" then
@@ -174,5 +201,7 @@ M.o = o
 M.configuration_error = configuration_error
 M.is_subtitle_extension = is_subtitle_extension
 M.refresh_subtitle_extensions = refresh_subtitle_extensions
+M.read_string_option = read_string_option
+M.read_list_option = read_list_option
 
 return M

@@ -149,7 +149,6 @@ local function parse_multistatus(xml)
 end
 
 
-M.decode_xml = decode_xml
 M.parse_multistatus = parse_multistatus
 
 return M

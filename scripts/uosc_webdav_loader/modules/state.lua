@@ -21,6 +21,9 @@ local state = {
     open = false,
     menu_opened = false,
     loading = false,
+    cache_stale = false, -- listing currently painted from an expired cache
+    refreshing = false, -- background refresh of a cached folder in flight
+    refresh_error = nil, -- last background refresh failure while stale
     view = "browse", -- browse | all | search
 
     root_url = nil,
@@ -76,6 +79,18 @@ local function is_loading()
     return state.loading
 end
 
+local function is_cache_stale()
+    return state.cache_stale
+end
+
+local function is_refreshing()
+    return state.refreshing
+end
+
+local function get_refresh_error()
+    return state.refresh_error
+end
+
 local function get_view()
     return state.view
 end
@@ -116,12 +131,18 @@ local function get_selected()
     return state.selected
 end
 
-local function is_selected(url_value)
-    return state.selected[url.canonical_url(url_value)] == true
+local function is_selected_key(key)
+    return state.selected[key] == true
 end
 
+
+local function is_added_key(key)
+    return state.added[key] == true
+end
+
+
 local function is_added(url_value)
-    return state.added[url.canonical_url(url_value)] == true
+    return is_added_key(url.canonical_url(url_value))
 end
 
 local function get_errors()
@@ -166,6 +187,18 @@ end
 
 local function set_loading(value)
     state.loading = value
+end
+
+local function set_cache_stale(value)
+    state.cache_stale = value
+end
+
+local function set_refreshing(value)
+    state.refreshing = value
+end
+
+local function set_refresh_error(value)
+    state.refresh_error = value
 end
 
 local function set_view(value)
@@ -298,6 +331,9 @@ local function reset_browser_state()
     state.open = false
     state.menu_opened = false
     state.loading = false
+    state.cache_stale = false
+    state.refreshing = false
+    state.refresh_error = nil
     state.view = "browse"
     state.root_url = nil
     state.current_url = nil
@@ -351,24 +387,10 @@ local function cancel_work()
     state.generation = state.generation + 1
 
     if state.crawl then
-        state.crawl.cancelled = true
-
-        local scheduler = state.crawl.scheduler
-
-        if scheduler then
-            local tail = scheduler.tail or #scheduler.queue
-            local queued = tail - scheduler.head + 1
-
-            if queued > 0 then
-                state.crawl.pending = math.max(
-                    0,
-                    state.crawl.pending - queued
-                )
-            end
-
-            scheduler.queue = {}
-            scheduler.head = 1
-            scheduler.tail = 0
+        if state.crawl.cancel then
+            state.crawl.cancel()
+        else
+            state.crawl.cancelled = true
         end
 
         state.crawl = nil
@@ -376,6 +398,20 @@ local function cancel_work()
 
     clear_handles()
 end
+
+local function close_session(before_reset)
+    local current_url = state.current_url
+
+    cancel_work()
+
+    if before_reset then
+        before_reset()
+    end
+
+    reset_browser_state()
+    return current_url
+end
+
 
 local function selection_count()
     local count = 0
@@ -402,6 +438,9 @@ M.COMMAND_PREFIX = COMMAND_PREFIX
 M.is_open = is_open
 M.is_menu_opened = is_menu_opened
 M.is_loading = is_loading
+M.is_cache_stale = is_cache_stale
+M.is_refreshing = is_refreshing
+M.get_refresh_error = get_refresh_error
 M.get_view = get_view
 M.get_root_url = get_root_url
 M.get_current_url = get_current_url
@@ -412,8 +451,9 @@ M.get_files = get_files
 M.get_folders = get_folders
 M.get_folder_set = get_folder_set
 M.get_selected = get_selected
-M.is_selected = is_selected
+M.is_selected_key = is_selected_key
 M.is_added = is_added
+M.is_added_key = is_added_key
 M.get_errors = get_errors
 M.get_error = get_error
 M.get_progress = get_progress
@@ -426,6 +466,9 @@ M.get_pending_playlist_reorder = get_pending_playlist_reorder
 M.set_open = set_open
 M.set_menu_opened = set_menu_opened
 M.set_loading = set_loading
+M.set_cache_stale = set_cache_stale
+M.set_refreshing = set_refreshing
+M.set_refresh_error = set_refresh_error
 M.set_view = set_view
 M.set_root_url = set_root_url
 M.set_current_url = set_current_url
@@ -456,7 +499,7 @@ M.inc_pending_closes = inc_pending_closes
 M.dec_pending_closes = dec_pending_closes
 
 -- Lifecycle / helpers
-M.reset_browser_state = reset_browser_state
+M.close_session = close_session
 M.track_handle = track_handle
 M.cancel_work = cancel_work
 M.selection_count = selection_count

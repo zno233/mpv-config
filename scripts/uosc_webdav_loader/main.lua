@@ -193,11 +193,14 @@ local function handle_event(json)
 
         -- Capture the directory before teardown so the last-dir persistence
         -- still has a URL to write after reset_browser_state clears it.
-        local current_url = state.get_current_url()
+        local was_stale = state.is_cache_stale()
+        local closed_url = state.close_session()
 
-        state.cancel_work()
-        state.reset_browser_state()
-        cache.close_cleanup(current_url)
+        if was_stale then
+            cache.close_cleanup(nil)
+        else
+            cache.close_cleanup(closed_url)
+        end
     end
 end
 
@@ -239,13 +242,11 @@ local function open_browser()
         return
     end
 
-    state.cancel_work()
-    state.reset_browser_state()
+    state.close_session()
 
     state.set_open(true)
     state.set_menu_opened(false)
     state.set_root_url(url.normalize_folder_url(o.url))
-    state.set_current_url(state.get_root_url())
 
     actions.sync_added_from_playlist()
 
@@ -281,6 +282,33 @@ mp.register_script_message("refresh", function()
         menu.refresh_current()
     else
         open_browser()
+    end
+end)
+mp.register_script_message("clear-cache", function()
+    local cleared = cache.clear_all()
+
+    if cleared then
+        notify("WebDAV: cache cleared.", 3)
+    else
+        notify("WebDAV: cache cleared (cache directory unavailable).", 3)
+    end
+
+    if state.is_open()
+        and state.get_view() == "browse"
+        and state.get_current_url()
+    then
+        menu.refresh_current()
+    end
+end)
+
+
+-- Flush deferred cache writes and last-directory state even when mpv exits
+-- without going through the menu close callback.
+mp.register_event("shutdown", function()
+    if state.is_cache_stale() then
+        cache.close_cleanup(nil)
+    else
+        cache.close_cleanup(state.get_current_url())
     end
 end)
 
